@@ -1,4 +1,5 @@
 .claude
 /example
-image.img
+image*.img
 /bin
+/img

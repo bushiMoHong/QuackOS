@@ -17,7 +17,7 @@ ARCH ?= arm
 
 # ---- liblinux user-space binary ----
 LIBLINUX_DIR  := liblinux
-IMG_FILE      ?= ../image.img
+IMG_FILE      ?= ../image-$(ARCH).img
 
 # ---- Per-architecture configuration ----
 ifeq ($(ARCH),arm)
@@ -29,7 +29,9 @@ ifeq ($(ARCH),arm)
 else ifeq ($(ARCH),rv)
   TARGET_TRIPLE := riscv64gc-unknown-none-elf
   QEMU          := qemu-system-riscv64
-  QEMU_ARGS     := -M virt -m 512M -nographic
+  QEMU_ARGS     := -M virt -m 512M -nographic \
+                   -drive file=$(IMG_FILE),format=raw,if=none,id=drive0 \
+                   -device virtio-blk-device,drive=drive0,bus=virtio-mmio-bus.0
 else ifeq ($(ARCH),la)
   TARGET_TRIPLE := loongarch64-unknown-none
   QEMU          := qemu-system-loongarch64

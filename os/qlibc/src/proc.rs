@@ -92,12 +92,22 @@ pub fn wait4() -> Result<(usize, usize), isize> {
     // wait4 has two return values: x0 = child_tid (or -errno), x1 = status
     let x0: usize;
     let x1: usize;
+    #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!(
             "svc #1",
             in("x8") syscall::SYS_WAIT4,
             out("x0") x0,
             out("x1") x1,
+        );
+    }
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            in("x17") syscall::SYS_WAIT4,
+            out("x10") x0,
+            out("x11") x1,
         );
     }
     let ret = x0 as isize;

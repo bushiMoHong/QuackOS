@@ -1,8 +1,13 @@
-//! Raw `svc #1` syscall bindings.
+//! Raw native syscall bindings.
 //!
 //! **This is the ONLY `unsafe` module in qlibc.**  Every other module calls
 //! these helpers to cross the kernel boundary, then wraps the result in a
 //! safe API.
+//!
+//! AArch64 uses `svc #1` (syscall number in x8, args in x0-x5, ret in x0);
+//! RISC-V uses `ecall` (syscall number in a7=x17, args in a0-a5=x10-x15,
+//! ret in a0=x10).  The kernel's RISC-V trap frame re-maps a0-a7 onto the
+//! aarch64-style x0-x8 fields, so the call convention matches on both arches.
 
 use core::arch::asm;
 
@@ -36,77 +41,72 @@ pub(crate) const SYS_IPC_CALL_TIMEOUT:     u64 = 24;
 // Generic syscall helpers (0–6 arguments)
 // ---------------------------------------------------------------------------
 
+/// Issue one native syscall with up to 6 arguments.
+///
+/// The per-architecture `asm!` block is selected by `#[cfg(target_arch)]`.
 #[inline(always)]
-pub(crate) unsafe fn syscall0(nr: u64) -> usize {
+unsafe fn do_svc(nr: u64, a0: usize, a1: usize, a2: usize,
+                 a3: usize, a4: usize, a5: usize) -> usize {
     let ret: usize;
+    #[cfg(target_arch = "aarch64")]
     unsafe {
-        asm!("svc #1", in("x8") nr, lateout("x0") ret);
+        asm!(
+            "svc #1",
+            in("x8") nr,
+            in("x0") a0, in("x1") a1, in("x2") a2,
+            in("x3") a3, in("x4") a4, in("x5") a5,
+            lateout("x0") ret,
+        );
+    }
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        asm!(
+            "ecall",
+            in("x17") nr,
+            in("x10") a0, in("x11") a1, in("x12") a2,
+            in("x13") a3, in("x14") a4, in("x15") a5,
+            lateout("x10") ret,
+        );
     }
     ret
+}
+
+#[inline(always)]
+pub(crate) unsafe fn syscall0(nr: u64) -> usize {
+    unsafe { do_svc(nr, 0, 0, 0, 0, 0, 0) }
 }
 
 #[inline(always)]
 pub(crate) unsafe fn syscall1(nr: u64, a0: usize) -> usize {
-    let ret: usize;
-    unsafe {
-        asm!("svc #1", in("x8") nr, in("x0") a0, lateout("x0") ret);
-    }
-    ret
+    unsafe { do_svc(nr, a0, 0, 0, 0, 0, 0) }
 }
 
 #[inline(always)]
 pub(crate) unsafe fn syscall2(nr: u64, a0: usize, a1: usize) -> usize {
-    let ret: usize;
-    unsafe {
-        asm!("svc #1", in("x8") nr, in("x0") a0, in("x1") a1,
-             lateout("x0") ret);
-    }
-    ret
+    unsafe { do_svc(nr, a0, a1, 0, 0, 0, 0) }
 }
 
 #[inline(always)]
 pub(crate) unsafe fn syscall3(nr: u64, a0: usize, a1: usize, a2: usize) -> usize {
-    let ret: usize;
-    unsafe {
-        asm!("svc #1", in("x8") nr, in("x0") a0, in("x1") a1,
-             in("x2") a2, lateout("x0") ret);
-    }
-    ret
+    unsafe { do_svc(nr, a0, a1, a2, 0, 0, 0) }
 }
 
 #[inline(always)]
 pub(crate) unsafe fn syscall4(nr: u64, a0: usize, a1: usize, a2: usize,
                               a3: usize) -> usize {
-    let ret: usize;
-    unsafe {
-        asm!("svc #1", in("x8") nr, in("x0") a0, in("x1") a1,
-             in("x2") a2, in("x3") a3, lateout("x0") ret);
-    }
-    ret
+    unsafe { do_svc(nr, a0, a1, a2, a3, 0, 0) }
 }
 
 #[inline(always)]
 pub(crate) unsafe fn syscall5(nr: u64, a0: usize, a1: usize, a2: usize,
                               a3: usize, a4: usize) -> usize {
-    let ret: usize;
-    unsafe {
-        asm!("svc #1", in("x8") nr, in("x0") a0, in("x1") a1,
-             in("x2") a2, in("x3") a3, in("x4") a4,
-             lateout("x0") ret);
-    }
-    ret
+    unsafe { do_svc(nr, a0, a1, a2, a3, a4, 0) }
 }
 
 #[inline(always)]
 pub(crate) unsafe fn syscall6(nr: u64, a0: usize, a1: usize, a2: usize,
                               a3: usize, a4: usize, a5: usize) -> usize {
-    let ret: usize;
-    unsafe {
-        asm!("svc #1", in("x8") nr, in("x0") a0, in("x1") a1,
-             in("x2") a2, in("x3") a3, in("x4") a4, in("x5") a5,
-             lateout("x0") ret);
-    }
-    ret
+    unsafe { do_svc(nr, a0, a1, a2, a3, a4, a5) }
 }
 
 /// Convert a raw isize return to Result<usize, isize>.

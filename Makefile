@@ -16,7 +16,7 @@
 
 ARCH ?= arm
 
-IMG     = image.img
+IMG     = image-$(ARCH).img
 SIZE_MB = 128
 BIN_DIR = bin
 

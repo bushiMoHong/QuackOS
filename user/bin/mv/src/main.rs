@@ -4,6 +4,7 @@
 use core::ffi::CStr;
 use qlibc::{console, fs, proc};
 
+#[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
     ".globl _start",
     "_start:",
@@ -14,6 +15,20 @@ core::arch::global_asm!(
     "ldr x0, [x2]",
     "add x1, x2, #8",
     "b   {mv_main}",
+    mv_main = sym mv_main,
+);
+
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".globl _start",
+    "_start:",
+    "mv   s0, zero",
+    "mv   ra, zero",
+    "mv   a2, sp",
+    "andi sp, a2, -16",
+    "ld   a0, 0(a2)",
+    "addi a1, a2, 8",
+    "call {mv_main}",
     mv_main = sym mv_main,
 );
 

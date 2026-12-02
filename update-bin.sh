@@ -1,28 +1,36 @@
 #!/bin/bash
-# update-bin.sh — build all native user programs and copy ELFs to bin/
+# update-bin.sh — build all native user programs and copy ELFs to bin/<arch>/bin/
 #
-# Usage: ./update-bin.sh [--clean]
-#   --clean    also run "make clean" before building
+# Usage: ./update-bin.sh [ARCH] [--clean]
+#   ARCH        arm (default) | rv | la
+#   --clean     also run "make clean" before building
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 USER_BIN="$SCRIPT_DIR/user/bin"
-OUT_DIR="$SCRIPT_DIR/bin"
+
+ARCH=arm
+clean_first=false
+
+for arg in "$@"; do
+    case "$arg" in
+        --clean) clean_first=true ;;
+        arm|rv|la) ARCH="$arg" ;;
+        *) echo "unknown arg: $arg" >&2; exit 2 ;;
+    esac
+done
+
+OUT_DIR="$SCRIPT_DIR/bin/$ARCH/bin"
 
 # Colour output
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 NC='\033[0m'
 
-clean_first=false
-if [[ "${1:-}" == "--clean" ]]; then
-    clean_first=true
-fi
-
 mkdir -p "$OUT_DIR"
 
-echo "==> Scanning $USER_BIN ..."
+echo "==> Scanning $USER_BIN (ARCH=$ARCH) ..."
 built=0
 failed=0
 
@@ -43,7 +51,7 @@ for dir in "$USER_BIN"/*/; do
         make clean > /dev/null 2>&1 || true
     fi
 
-    if make 2>&1 | tail -5; then
+    if make ARCH="$ARCH" 2>&1 | tail -5; then
         if [[ -f "$name" ]]; then
             cp "$name" "$OUT_DIR/$name"
             echo -e "    ${GREEN}OK${NC}  →  $OUT_DIR/$name"

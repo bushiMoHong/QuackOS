@@ -3,6 +3,7 @@
 
 use qlibc::{console, proc};
 
+#[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
     ".globl _start",
     "_start:",
@@ -11,6 +12,18 @@ core::arch::global_asm!(
     "mov x2, sp",
     "and sp, x2, #-16",
     "b   {clear_main}",
+    clear_main = sym clear_main,
+);
+
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".globl _start",
+    "_start:",
+    "mv   s0, zero",
+    "mv   ra, zero",
+    "mv   a2, sp",
+    "andi sp, a2, -16",
+    "call {clear_main}",
     clear_main = sym clear_main,
 );
 

@@ -38,6 +38,14 @@ const LIBLINUX_ELF: &[u8] = include_bytes!("../../../liblinux/target/riscv64gc-u
 const LIBLINUX_ELF: &[u8] = include_bytes!("../../../liblinux/target/loongarch64-unknown-none/release/liblinux");
 
 // ---------------------------------------------------------------------------
+// VirtIO-blk MMIO base address (per-architecture)
+// ---------------------------------------------------------------------------
+#[cfg(target_arch = "aarch64")]
+const VIRTIO_MMIO_BASE: usize = 0x0a000000;
+#[cfg(target_arch = "riscv64")]
+const VIRTIO_MMIO_BASE: usize = 0x10001000;
+
+// ---------------------------------------------------------------------------
 // BootInfo — passed from kernel to liblinux
 // ---------------------------------------------------------------------------
 
@@ -74,8 +82,8 @@ pub fn run_init() -> ! {
     // ------------------------------------------------------------------
     // 1. Create the virtio-blk device + mount ext4
     // ------------------------------------------------------------------
-    let virtio_blk = VirtIOBlockDev::new(0x0a000000)
-        .expect("Failed to init virtio-blk at 0x0a000000");
+    let virtio_blk = VirtIOBlockDev::new(VIRTIO_MMIO_BASE)
+        .expect("Failed to init virtio-blk");
     let block_device: Arc<dyn BlockDevice> = Arc::new(virtio_blk);
 
     print_uart("VirtIO block device ready\n");
