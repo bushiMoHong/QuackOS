@@ -61,7 +61,10 @@ fn resp_err(resp: &[u8; IPC_MAX]) -> Result<(), isize> {
 // ---------------------------------------------------------------------------
 
 /// BootInfo VA (must match kernel/liblinux).
-const BOOTINFO_VA: usize = 0x22b000;
+#[cfg(not(target_arch = "riscv64"))]
+pub const BOOTINFO_VA: usize = 0x22b000;
+#[cfg(target_arch = "riscv64")]
+pub const BOOTINFO_VA: usize = 0x20_0000_0000;
 
 /// Cached CWD, initialised from BootInfo on first use.
 /// Defaults to "/" until BootInfo is read.

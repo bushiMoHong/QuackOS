@@ -62,7 +62,7 @@ unsafe fn do_svc(nr: u64, a0: usize, a1: usize, a2: usize,
     unsafe {
         asm!(
             "ecall",
-            in("x17") nr,
+            in("x17") (nr | (1u64 << 63)),
             in("x10") a0, in("x11") a1, in("x12") a2,
             in("x13") a3, in("x14") a4, in("x15") a5,
             lateout("x10") ret,

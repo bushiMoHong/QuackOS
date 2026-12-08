@@ -1,22 +1,10 @@
-//! Top-level C-ABI trap handler called from `vector.S`.
+//! Dispatch traps from `trap.S` to the installed kernel callbacks.
 //!
-//! # Calling convention
-//!
-//! `vector.S` calls `extern "C" fn trap_handler(tf: &mut TrapFrame)`.
-//!
-//! `tf` points to the fully saved register state on the stack.
-//! On return, the assembly will restore context from this frame and `eret`.
-//!
-//! # Handler storage
-//!
-//! Each handler callback is a standalone thin function pointer (single `usize`).
-//! No trait objects, no fat pointers, no niche optimisation — just six
-//! `static mut` values.  This avoids the rlib linking issue where
-//! `Option<&dyn TrapHandler>` fat-pointer storage behaves unpredictably
-//! when the arch crate is an rlib linked into a separate binary.
+//! Each callback is stored as a thin function pointer. The assembly restores
+//! the trap frame and executes `sret` when the handler returns.
 
 use super::context::{ExceptionKind, ExceptionSource, TrapFrame};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // ---------------------------------------------------------------------------
 // Six handler function pointers — one per exception category
@@ -24,12 +12,24 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 type TrapFn = unsafe fn(tf: &mut TrapFrame);
 
-static mut HANDLE_USER_SYNC:   Option<TrapFn> = None;
-static mut HANDLE_USER_IRQ:    Option<TrapFn> = None;
-static mut HANDLE_KERNEL_SYNC: Option<TrapFn> = None;
-static mut HANDLE_KERNEL_IRQ:  Option<TrapFn> = None;
-static mut HANDLE_FIQ:         Option<TrapFn> = None;
-static mut HANDLE_SERROR:      Option<TrapFn> = None;
+// 函数指针存进 AtomicUsize（不可变 static + 原子访问），避免 `static mut`
+// 在 rlib 多 codegen-unit 下被复制导致「写入的副本」和「读取的副本」不一致。
+static HANDLE_USER_SYNC: AtomicUsize = AtomicUsize::new(0);
+static HANDLE_USER_IRQ: AtomicUsize = AtomicUsize::new(0);
+static HANDLE_KERNEL_SYNC: AtomicUsize = AtomicUsize::new(0);
+static HANDLE_KERNEL_IRQ: AtomicUsize = AtomicUsize::new(0);
+static HANDLE_FIQ: AtomicUsize = AtomicUsize::new(0);
+static HANDLE_SERROR: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+unsafe fn call_handler(slot: &AtomicUsize, name: &str, tf: &mut TrapFrame) {
+    let f = slot.load(Ordering::Relaxed);
+    if f == 0 {
+        panic!("{} handler not installed", name);
+    }
+    let f: TrapFn = core::mem::transmute(f);
+    f(tf);
+}
 
 /// Set once `set_trap_handler` has been called.
 static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -55,14 +55,12 @@ pub fn set_trap_fns(
     fiq: TrapFn,
     serror: TrapFn,
 ) {
-    unsafe {
-        HANDLE_USER_SYNC   = Some(user_sync);
-        HANDLE_USER_IRQ    = Some(user_irq);
-        HANDLE_KERNEL_SYNC = Some(kernel_sync);
-        HANDLE_KERNEL_IRQ  = Some(kernel_irq);
-        HANDLE_FIQ         = Some(fiq);
-        HANDLE_SERROR      = Some(serror);
-    }
+    HANDLE_USER_SYNC.store(user_sync as usize, Ordering::Relaxed);
+    HANDLE_USER_IRQ.store(user_irq as usize, Ordering::Relaxed);
+    HANDLE_KERNEL_SYNC.store(kernel_sync as usize, Ordering::Relaxed);
+    HANDLE_KERNEL_IRQ.store(kernel_irq as usize, Ordering::Relaxed);
+    HANDLE_FIQ.store(fiq as usize, Ordering::Relaxed);
+    HANDLE_SERROR.store(serror as usize, Ordering::Relaxed);
     HANDLER_INSTALLED.store(true, Ordering::Release);
 }
 
@@ -108,7 +106,7 @@ pub fn install_trap_handler<H: TrapHandler>() {
 }
 
 // ---------------------------------------------------------------------------
-// C entry point — called from vector.S
+// C entry point — called from trap.S
 // ---------------------------------------------------------------------------
 
 /// The assembly-level trap entry dispatches here.
@@ -120,30 +118,30 @@ pub unsafe extern "C" fn trap_handler(tf: &mut TrapFrame) {
     match (source, kind) {
         // ---------- userspace ----------
         (ExceptionSource::LowerAArch64, ExceptionKind::Synchronous) => {
-            HANDLE_USER_SYNC.expect("user sync handler not installed")(tf);
+            call_handler(&HANDLE_USER_SYNC, "user sync", tf);
         }
         (ExceptionSource::LowerAArch64, ExceptionKind::Irq) => {
-            HANDLE_USER_IRQ.expect("user IRQ handler not installed")(tf);
+            call_handler(&HANDLE_USER_IRQ, "user IRQ", tf);
         }
         (ExceptionSource::LowerAArch64, ExceptionKind::Fiq) => {
-            HANDLE_FIQ.expect("FIQ handler not installed")(tf);
+            call_handler(&HANDLE_FIQ, "FIQ", tf);
         }
         (ExceptionSource::LowerAArch64, ExceptionKind::SError) => {
-            HANDLE_SERROR.expect("SError handler not installed")(tf);
+            call_handler(&HANDLE_SERROR, "SError", tf);
         }
 
         // ---------- kernel ----------
         (ExceptionSource::CurrentSpEl0 | ExceptionSource::CurrentSpElx, ExceptionKind::Synchronous) => {
-            HANDLE_KERNEL_SYNC.expect("kernel sync handler not installed")(tf);
+            call_handler(&HANDLE_KERNEL_SYNC, "kernel sync", tf);
         }
         (ExceptionSource::CurrentSpEl0 | ExceptionSource::CurrentSpElx, ExceptionKind::Irq) => {
-            HANDLE_KERNEL_IRQ.expect("kernel IRQ handler not installed")(tf);
+            call_handler(&HANDLE_KERNEL_IRQ, "kernel IRQ", tf);
         }
         (ExceptionSource::CurrentSpEl0 | ExceptionSource::CurrentSpElx, ExceptionKind::Fiq) => {
-            HANDLE_FIQ.expect("FIQ handler not installed")(tf);
+            call_handler(&HANDLE_FIQ, "FIQ", tf);
         }
         (ExceptionSource::CurrentSpEl0 | ExceptionSource::CurrentSpElx, ExceptionKind::SError) => {
-            HANDLE_SERROR.expect("SError handler not installed")(tf);
+            call_handler(&HANDLE_SERROR, "SError", tf);
         }
 
         // ---------- AArch32 (unexpected) ----------

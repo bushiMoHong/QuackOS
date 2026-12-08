@@ -10,7 +10,7 @@ PHDRS
 
 SECTIONS
 {
-  . = 0x200000;
+  . = DEFINED(LIBLINUX_BASE) ? LIBLINUX_BASE : 0x200000;
 
   .text : {
     *(.text._start)

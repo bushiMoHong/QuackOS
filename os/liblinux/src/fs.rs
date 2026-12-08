@@ -11,7 +11,7 @@ use crate::task::TaskStruct;
 
 /// Fixed user-space address where the kernel writes BootInfo (must match
 /// elf_loader::BOOTINFO_VA and liblinux's main.rs).
-const BOOTINFO_ADDR: usize = 0x22b000;
+use crate::BOOTINFO_ADDR;
 
 // Linux open flags (partial)
 pub const O_RDONLY: u32 = 0x0000;

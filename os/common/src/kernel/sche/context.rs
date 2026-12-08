@@ -202,6 +202,16 @@ pub fn schedule() {
         // ...
     }
 
+    #[cfg(target_arch = "riscv64")]
+    if next_tid != current_tid {
+        let _ = thread::with_thread_mut(current_tid, |t| unsafe {
+            t.user_extensions.save();
+        });
+        let _ = thread::with_thread(next_tid, |t| unsafe {
+            t.user_extensions.restore();
+        });
+    }
+
     // 7. Context switch — **no locks held from this point**.
     //
     // SAFETY:

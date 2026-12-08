@@ -33,12 +33,11 @@ use task::TaskStruct;
 // BootInfo — must match the kernel's definition
 // ---------------------------------------------------------------------------
 
-/// Fixed user-space address where the kernel writes BootInfo.
-/// Placed right after SAVE_AREA (34×u64 = 272 bytes at the .bss Symbol) so
-/// it lives in the same already-mapped page and the kernel's BootInfo write
-/// never overlaps with live liblinux data.
-/// Must match the kernel-side `elf_loader::BOOTINFO_VA`.
+/// Dedicated page shared with the kernel and qlibc.
+#[cfg(not(target_arch = "riscv64"))]
 const BOOTINFO_ADDR: usize = 0x22b000;
+#[cfg(target_arch = "riscv64")]
+const BOOTINFO_ADDR: usize = 0x20_0000_0000;
 
 #[repr(C)]
 struct BootInfo {
@@ -172,16 +171,16 @@ pub extern "C" fn _start() -> ! {
 
     // 5. Set up the Linux program's initial stack, then jump to it.
     //
-    // AArch64 Linux process entry convention:
+    // Linux process entry convention for AArch64 and RV64:
     //   sp → argc (8 bytes)
     //        argv[0..argc], NULL  (8 bytes each)
     //        envp[0..N], NULL     (8 bytes each)
     //        auxv[0..N], AT_NULL  (16 bytes each)
     //        (16-byte aligned)
     //
-    // Reserve one page for this data below the stack top.
+    // Keep two pages of startup data below liblinux's own bootstrap stack.
     let entry = bootinfo.program_entry as usize;
-    let sp = bootinfo.stack_top as usize - 4096;
+    let sp = bootinfo.stack_top as usize - 4 * 4096;
 
     // Helper constants
     const AT_PHDR: u64   = 3;
@@ -194,23 +193,16 @@ pub extern "C" fn _start() -> ! {
     const AT_RANDOM: u64 = 25;
     const AT_NULL: u64   = 0;
 
-    // argc/argv from the parent process (preserved across exec via BootInfo)
-    let argc = bootinfo.argc as usize;
-
     unsafe {
         let p = sp as *mut u64;
-        // Zero the first 512 bytes of the stack page (enough for argc +
-        // argv pointers + auxv; no code beyond this range writes here).
-        core::ptr::write_bytes(p, 0u8, 512);
-
         // Write argv strings backwards from near the top of the page.
-        let mut wp = (p as usize) + 4096 - 8;
+        let mut wp = sp + 2 * 4096;
         let mut argv_ptrs = [0usize; 128];
         let mut arg_idx = 0usize;
 
         // Decode null-separated strings from BootInfo.argv_buf
         let mut buf_pos = 0usize;
-        while buf_pos < bootinfo.argv_buf.len() && arg_idx < 128 {
+        while buf_pos < bootinfo.argv_buf.len() && arg_idx < argv_ptrs.len().min(bootinfo.argc as usize) {
             while buf_pos < bootinfo.argv_buf.len() && bootinfo.argv_buf[buf_pos] == 0 {
                 buf_pos += 1;
             }
@@ -259,7 +251,7 @@ pub extern "C" fn _start() -> ! {
 
         // Stack layout (bottom-up from p):
         //   [argc] [argv...] [NULL] [PS1] [PWD] [HOME] [NULL] [auxv...]
-        p.write_volatile(argc as u64);
+        p.write_volatile(arg_idx as u64);
         let a = p.add(1);
         for i in 0..arg_idx {
             a.add(i).write_volatile(argv_ptrs[i] as u64);
@@ -287,19 +279,19 @@ pub extern "C" fn _start() -> ! {
         unsafe { auxv.add(12).write_volatile(AT_CLKTCK); }
         unsafe { auxv.add(13).write_volatile(100); }
         // AT_RANDOM — 16 random bytes for stack canary / arc4random
-        // The data lives at sp+208, right after the auxv table.
+        wp -= 16;
         unsafe { auxv.add(14).write_volatile(AT_RANDOM); }
-        unsafe { auxv.add(15).write_volatile((sp + 208) as u64); }
+        unsafe { auxv.add(15).write_volatile(wp as u64); }
         // AT_NULL terminator
         unsafe { auxv.add(16).write_volatile(AT_NULL); }
         unsafe { auxv.add(17).write_volatile(0); }
 
-        // 16 pseudo-random bytes at sp+208
+        // Startup bytes referenced by AT_RANDOM.
         let random_bytes: [u8; 16] = [
             0x7f, 0x3a, 0x91, 0x4e, 0x56, 0xb8, 0x2c, 0x0d,
             0xe1, 0xf5, 0x48, 0x37, 0xaa, 0x9b, 0x6c, 0x12,
         ];
-        core::ptr::copy_nonoverlapping(random_bytes.as_ptr(), (sp + 208) as *mut u8, 16);
+        core::ptr::copy_nonoverlapping(random_bytes.as_ptr(), wp as *mut u8, 16);
 
         #[cfg(target_arch = "aarch64")]
         asm!("dsb ishst");

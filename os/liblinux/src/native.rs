@@ -33,6 +33,11 @@ const SYS_CSPACE_DERIVE:         u64 = 26;
 const SYS_CSPACE_REVOKE:         u64 = 27;
 const SYS_CSPACE_MOVE:           u64 = 28;
 const SYS_CSPACE_DELETE:         u64 = 29;
+const SYS_MONOTONIC_TIME_NS:     u64 = 30;
+
+pub fn monotonic_time_ns() -> u64 {
+    unsafe { svc1(SYS_MONOTONIC_TIME_NS, 0, 0, 0, 0) as u64 }
+}
 
 /// 发起一次 native syscall（6 个通用参数）。
 ///
@@ -51,7 +56,7 @@ unsafe fn do_svc(nr: u64, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize,
     #[cfg(target_arch = "riscv64")]
     asm!(
         "ecall",
-        in("x17") nr,
+        in("x17") (nr | (1u64 << 63)),
         in("x10") a0, in("x11") a1, in("x12") a2, in("x13") a3, in("x14") a4, in("x15") a5,
         lateout("x10") ret,
     );
@@ -166,7 +171,7 @@ pub unsafe fn wait4() -> (isize, usize) {
     #[cfg(target_arch = "riscv64")]
     core::arch::asm!(
         "ecall",
-        in("x17") SYS_WAIT4,
+        in("x17") (SYS_WAIT4 | (1u64 << 63)),
         out("x10") x0,
         out("x11") x1,
     );

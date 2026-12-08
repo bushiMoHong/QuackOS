@@ -237,14 +237,20 @@ pub fn reflect_linux_syscall(tf: &mut TrapFrame) {
     // Redirect execution to liblinux handler
     tf.elr = handler_pc;
     tf.general.x0 = save_area;
-    tf.spsr = 0; // EL0t
+    #[cfg(target_arch = "aarch64")]
+    { tf.spsr = 0; }
+    #[cfg(target_arch = "riscv64")]
+    { tf.spsr = crate::arch::base::trap::extensions::reflected_user_status(); }
 }
 
 struct CommonTrapHandler;
 
 /// UART output: write a single byte to the PL011 at 0x09000000.
 pub(crate) fn uart_putc(c: u8) {
+    #[cfg(target_arch = "aarch64")]
     const UART0_DR: *mut u8 = 0x09000000 as *mut u8;
+    #[cfg(target_arch = "riscv64")]
+    const UART0_DR: *mut u8 = 0x10000000 as *mut u8;
     unsafe { core::ptr::write_volatile(UART0_DR, c); }
 }
 
@@ -354,7 +360,6 @@ impl TrapHandler for CommonTrapHandler {
     fn handle_user_sync(tf: &mut TrapFrame) {
         let esr = tf.esr();
         let ec = ((esr >> 26) & 0x3F) as usize;
-
         match ec {
             // ── SVC from AArch64 (0b010101) ──
             // The 16-bit immediate value in ISS[15:0] distinguishes:
@@ -373,6 +378,8 @@ impl TrapHandler for CommonTrapHandler {
                         // ELR already points past the SVC (AArch64 SVC saves PC+4).
                         // Do NOT add 4 here — that would skip the next instruction.
                         let nr = tf.general.x8 as u64;
+                        #[cfg(target_arch = "riscv64")]
+                        let nr = nr & !(1 << 63);
                         native::native_syscall_dispatch(nr, tf);
                     }
                     _ => {

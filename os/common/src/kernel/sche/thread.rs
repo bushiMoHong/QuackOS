@@ -196,6 +196,9 @@ pub struct Thread {
     pub parent_tid: Option<ThreadId>,
     /// Exit code (set by exit_thread, read by wait4).
     pub exit_code: i32,
+
+    #[cfg(target_arch = "riscv64")]
+    pub user_extensions: crate::arch::base::trap::extensions::UserExtensions,
 }
 
 impl Thread {
@@ -235,6 +238,8 @@ impl Thread {
             ipc_deadline: 0,
             parent_tid: None,
             exit_code: 0,
+            #[cfg(target_arch = "riscv64")]
+            user_extensions: crate::arch::base::trap::extensions::UserExtensions::ZERO,
         }
     }
 

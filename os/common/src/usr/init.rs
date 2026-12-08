@@ -22,7 +22,7 @@ use crate::print_uart;
 use crate::print_uart_hex;
 
 use crate::usr::proc::elf_loader::{
-    load_elf_bytes, map_user_stack, spawn_user_thread_in_as,
+    load_elf_bytes, map_bootinfo_page, map_user_stack, spawn_user_thread_in_as,
     BOOTINFO_VA, USER_STACK_TOP,
 };
 use crate::kernel::bmm::{self, create_kernel_mapped_page_table};
@@ -49,14 +49,7 @@ const VIRTIO_MMIO_BASE: usize = 0x10001000;
 // BootInfo — passed from kernel to liblinux
 // ---------------------------------------------------------------------------
 
-/// Fixed user-space address where BootInfo is placed.
-/// Must match liblinux's expected address.
-///
-/// Placed at liblinux's SAVE_AREA address, which is already
-/// mapped as RW by `load_elf_bytes`.  This avoids needing a separately
-/// mapped page.
-/// The BootInfo data is consumed before any Linux syscalls overwrite
-/// the SAVE_AREA with the LinuxContext.
+/// Shared with liblinux at process startup.
 const BOOTINFO_ADDR: usize = BOOTINFO_VA;
 
 #[repr(C)]
@@ -184,6 +177,11 @@ pub fn run_init() -> ! {
     //    (the isolated PT holds the mapping, not the current shared PT)
     // ------------------------------------------------------------------
     use crate::arch::base::mm::VirtAddr;
+    if !pt.find_pte(crate::arch::base::mm::VirtPageNum::from(BOOTINFO_VA >> 12))
+        .is_some_and(|pte| pte.is_valid())
+    {
+        map_bootinfo_page(&mut pt);
+    }
 
     let mut bootinfo = BootInfo {
         program_entry: user_elf.entry as u64,
@@ -192,10 +190,11 @@ pub fn run_init() -> ! {
         phdr_addr: user_elf.phdr_addr as u64,
         phent_size: user_elf.phent_size as u64,
         phnum: user_elf.phnum as u64,
-        argc: 0,
+        argc: 1,
         argv_buf: [0u8; 2048],
         cwd: [0u8; 256],
     };
+    bootinfo.argv_buf[..9].copy_from_slice(b"/bin/bash");
     // Set initial working directory to "/"
     bootinfo.cwd[0] = b'/';
 

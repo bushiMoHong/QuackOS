@@ -355,6 +355,7 @@ pub enum MapError {
 /// User-space pages (L2_LO[0]-L2_LO[0x47]) start empty.
 /// All intermediate pages are tracked via `PageTable::track_frame` and
 /// will be freed when the PageTable is dropped.
+#[cfg(target_arch = "aarch64")]
 pub fn create_kernel_mapped_page_table() -> Result<PageTable, MapError> {
     let mut pt = PageTable::new();
 
@@ -425,6 +426,32 @@ pub fn create_kernel_mapped_page_table() -> Result<PageTable, MapError> {
     Ok(pt)
 }
 
+#[cfg(target_arch = "riscv64")]
+pub fn create_kernel_mapped_page_table() -> Result<PageTable, MapError> {
+    let mut pt = PageTable::new();
+
+    // RAM 512MB：0x8000_0000–0xA000_0000，256 个 2MB 超级页，RWX 内核态（identity）
+    let ram_flags = PTEFlags { bits: PTEFlags::R | PTEFlags::W | PTEFlags::X };
+    for i in 0..256usize {
+        let pa = 0x8000_0000usize + i * 0x20_0000;
+        let pte = pt
+            .get_entry_at_level_mut(VirtPageNum::from(pa >> 12), 1)
+            .ok_or(MapError::OutOfMemory)?;
+        *pte = PageTableEntry::new(PhysPageNum::from(pa >> 12), ram_flags);
+    }
+
+    // MMIO：PLIC 0x0C00_0000、UART+virtio 0x1000_0000，2MB 超级页，RW 内核态（不执行）
+    let mmio_flags = PTEFlags { bits: PTEFlags::R | PTEFlags::W };
+    for pa in [0x0C00_0000usize, 0x1000_0000usize] {
+        let pte = pt
+            .get_entry_at_level_mut(VirtPageNum::from(pa >> 12), 1)
+            .ok_or(MapError::OutOfMemory)?;
+        *pte = PageTableEntry::new(PhysPageNum::from(pa >> 12), mmio_flags);
+    }
+
+    Ok(pt)
+}
+
 // ---------------------------------------------------------------------------
 // Clone user-space mappings from one PageTable to another
 // ---------------------------------------------------------------------------
@@ -448,6 +475,7 @@ pub fn clone_user_mappings(
 /// Like [`clone_user_mappings`] but only clones pages whose VA falls in
 /// `[start_va, end_va)`.  Used by exec to carry the liblinux image into the
 /// new address space without dragging along the old program's pages.
+#[cfg(target_arch = "aarch64")]
 pub fn clone_user_range(
     src: &PageTable,
     dst: &mut PageTable,
@@ -532,7 +560,43 @@ pub fn clone_user_range(
     Ok(())
 }
 
+#[cfg(target_arch = "riscv64")]
+pub fn clone_user_range(
+    src: &PageTable,
+    dst: &mut PageTable,
+    start_va: usize,
+    end_va: usize,
+) -> Result<(), MapError> {
+    // Kernel mappings use supervisor-only 2 MiB leaves. User mappings
+    // created by the ELF loader and native mmap use 4 KiB leaves.
+    for (i, root) in unsafe { src.root_ppn.get_pte_array() }.iter().enumerate() {
+        if !root.is_table() { continue; }
+        for (j, middle) in unsafe { root.ppn().get_pte_array() }.iter().enumerate() {
+            if !middle.is_table() { continue; }
+            for (k, leaf) in unsafe { middle.ppn().get_pte_array() }.iter().enumerate() {
+                if !leaf.is_block_or_page() || !leaf.is_user() { continue; }
+                let vpn = VirtPageNum::from((i << 18) | (j << 9) | k);
+                let va = VirtAddr::from(vpn).0;
+                if va < start_va || va >= end_va { continue; }
+                let dst_entry = dst.find_pte_create(vpn).ok_or(MapError::OutOfMemory)?;
+                let pa = alloc_page().ok_or(MapError::OutOfMemory)?;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        PhysAddr::from(leaf.ppn()).0 as *const u8,
+                        pa as *mut u8,
+                        PAGE_SIZE,
+                    );
+                }
+                *dst_entry = PageTableEntry::new(PhysPageNum::from(pa >> 12), leaf.flags());
+
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Read a raw u64 PTE from a page table at the given index.
+#[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn read_pte_raw(ppn: PhysPageNum, idx: usize) -> usize {
     let pa = PhysAddr::from(ppn).0;

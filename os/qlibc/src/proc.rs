@@ -105,7 +105,7 @@ pub fn wait4() -> Result<(usize, usize), isize> {
     unsafe {
         core::arch::asm!(
             "ecall",
-            in("x17") syscall::SYS_WAIT4,
+            in("x17") (syscall::SYS_WAIT4 | (1u64 << 63)),
             out("x10") x0,
             out("x11") x1,
         );

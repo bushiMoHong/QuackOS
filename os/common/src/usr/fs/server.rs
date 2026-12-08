@@ -518,12 +518,6 @@ impl FsServer {
                         let mut buf = vec![0u8; count.min(240)]; // 256 - 8 retval - 8 actual_len
                         match file.read(&mut buf) {                    // ← 改这里
                             Ok(n) => {
-                                print_uart("[op_read] req=");
-                                print_uart_hex(count as u64);
-                                print_uart(" ret=");
-                                print_uart_hex(n as u64);
-                                print_uart("\n");
-
                                 buf.truncate(n);
                                 resp[0..8].copy_from_slice(&0i64.to_le_bytes());
                                 resp[8..16].copy_from_slice(&(n as u64).to_le_bytes());

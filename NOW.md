@@ -1,81 +1,76 @@
-# ext4 metadata_csum 修复任务
+# 当前工作状态（2026-12-08）
 
-## 背景
+## riscv64 支持进展
 
-镜像启用了 `metadata_csum` feature flag (`feature_ro_compat & 0x400`)。这要求 ext4 驱动对所有元数据结构计算并维护 crc32c 校验和。当前 QuackOS 的 ext4 驱动在修改元数据时没有同步更新校验和，导致 host 内核挂载时报 "corrupted filesystem" (EBADMSG, code 74)。
+### 已完成并验证
+- qlibc 多架构：`os/qlibc/src/syscall.rs`（`do_svc` 按 `#[cfg(target_arch)]` 区分 `svc #1` / `ecall`）+ `proc.rs` 的 `wait4`。
+- liblinux rv：代码与 rv 二进制已具备。
+- 内核启动修复：
+  - `os/common/src/usr/init.rs`：virtio 基址按架构区分（arm `0x0a000000` / rv `0x10001000`）。
+  - `os/Makefile`：rv QEMU 参数补 `-drive ... -device virtio-blk-device,bus=virtio-mmio-bus.0`（rv virtio-mmio 在 `0x10001000`，DTB dump 确认）。
+- 7 个原生程序 rv 移植：rv `_start` 汇编 + `riscv64gc-unknown-quackos.json`（含 `llvm-abiname: lp64d`）+ Makefile 架构化。
+- `update-bin.sh` 架构化；镜像命名 `image-$(ARCH).img`。
 
-## 受影响的元数据类型
+### RV64 启动与验证
 
-### 1. Inode 校验和 ✅ 已修复
+QEMU virt 上，QuackOS 能挂载 ext4，启动静态链接的 RV64 bash，并通过串口执行命令。
 
-- **文件**: `os/common/src/usr/fs/ext4/inode.rs`
-- **修复内容**:
-  - `write_inode_on_disk()` — 移除 `if false &&`，启用校验和计算
-  - `write_inode()` — 新增校验和计算（创建新 inode 时调用）
-  - 校验和存储位置：低 16 位→偏移 0x7C(124)，高 16 位→偏移 0x82(130)
-  - `Ext4InodeDisk` 结构：`obso_faddr` / `size_hi` 字段顺序修正为内核布局
-- **校验和公式**:
-  - `i_csum_seed = crc32c(crc32c(s_checksum_seed, inum_le), generation_le)`
-  - `csum = crc32c(i_csum_seed, raw_inode)`（其中 0x7C 和 0x82 两处校验和字段清零）
+- 静态 glibc Linux 测试程序连续执行两次，均打印 `QUACK_LINUX_EXEC_OK`，bash 均读到退出码 `23`。
+- 独立汇编测试在 `clone` 和 `wait4` 前后检查 `t0/t1/t2/t6`、浮点寄存器和 RVV 寄存器。默认 CPU 配置和 `vlen=256` 均通过。
+- 重新编译了 7 个原生工具。通过串口运行了 `/bin/echo`、`/bin/ls /bin` 和 `/bin/sudo /bin/echo`。
+- `make rv` 和 `make arm` 构建通过。AArch64 QEMU 启动后通过 bash 内置 `echo` 冒烟验证。
 
-### 2. Inode 位图校验和 ✅ 已修复
+本机已更新 `bin/rv/bin` 的原生工具。工作区的 `image-rv.img` 保留原始内容，带新版工具的镜像副本可用以下命令启动。
 
-- **位置**: `Ext4GroupDescDisk.inode_bitmap_csum_lo` / `inode_bitmap_csum_hi`
-- **公式**: `crc32c(seed, bitmap[0..inodes_per_group/8])`（**不含组号**）
-
-### 3. Block 位图校验和 ✅ 已修复
-
-- **位置**: `Ext4GroupDescDisk.block_bitmap_csum_lo` / `block_bitmap_csum_hi`
-- **公式**: `crc32c(seed, bitmap[0..blocks_per_group/8])`（**不含组号**）
-
-### 4. 组描述符自身校验和 ✅ 已修复
-
-- **位置**: `Ext4GroupDescDisk.checksum`
-- **公式**: `crc32c(seed, grp_num_le) 逐段累加 descriptor 字节，取低 16 位`
-- **附带修复**: `itable_unused` 计数器在 alloc/dealloc inode 时正确增减并写回磁盘
-
-### 5. 超级块校验和 ✅ 已修复
-
-- **位置**: `Ext4SuperBlockDisk.checksum` (offset 0x3FC)
-- **公式**: `crc32c(~0, sb_data[0..0x3FC])`
-
-### 6. 目录块尾校验和 (dirent tail) ✅ 已修复
-
-- **位置**: 目录数据块末尾 12 字节的 `ext4_dir_entry_tail.det_checksum`
-- **公式**: `crc32c(i_csum_seed, dirent[0..tail_offset])`，`tail_offset = block_size - 12`
-- **修复**: 新增 `set_dirblock_csum()`，在 `add_entry`/`set_entry`/`delete_entry` 写回前调用
-
-### 7. 其他附带修复 ✅
-
-- **文件类型常量** (`dentry.rs`): `EXT4_DT_*` 之前误用了 mode 位 (`0x8`=REG 等)，改为正确的 dirent 类型 (`0x1`=REG, `0x2`=DIR, `0x7`=LNK)
-- **i_blocks** (`inode.rs`): `set_size` 之前用 `ceil(size/512)`，改为 `ceil(size/fs_block_size) * (fs_block_size/512)`
-- **extra_isize** (`inode.rs`): 新建 inode 时 `extra_isize` 之前为 0，改为 32（使 `i_checksum_hi` 参与校验和）
-
-### 8. 遗留问题（未处理）
-
-- extent tree 内部节点校验和（当前测试用例小文件不涉及）
-- 新 inode 的 `generation` 字段恒为 0（内核用随机值，NFS 场景才需要）
-- `mkdir` 未初始化 `.` / `..` 目录项（TODO）
-
-## 代码位置映射
-
-| 文件 | 相关函数/结构 |
-|---|---|
-| `os/common/src/usr/fs/ext4/inode.rs` | `write_inode()`, `write_inode_on_disk()`, `crc32c()`, `Ext4InodeDisk` |
-| `os/common/src/usr/fs/ext4/block_group.rs` | `GroupDesc::alloc_inode()`, `alloc_one_block()`, `alloc_block()`, `dealloc_*()`, `Ext4GroupDescDisk` |
-| `os/common/src/usr/fs/ext4/fs.rs` | `Ext4FileSystem::alloc_inode()`, `alloc_one_block()`, `alloc_block()`, `dealloc_*()` |
-| `os/common/src/usr/fs/ext4/super_block.rs` | `Ext4SuperBlock`, `Ext4SuperBlockDisk` |
-
-## 验证方法
-
-```bash
-# 在 host 上查看内核具体报哪部分校验失败
-sudo dmesg | grep -i ext4 | tail -20
-sudo fsck.ext4 -fn image.img
+```sh
+make run ARCH=rv IMG_FILE=/tmp/quack-runtime-rv.img
 ```
 
-## 修复优先级建议
+原生 RV64 ABI 已更新。重新制作镜像前，可用 `./update-bin.sh rv --clean` 重新构建工具。
+- bash 必须 strip：6.4MB 未 strip 会 OOM（`HEAP_SIZE = 8MB`），strip 后 1.89MB 正常。
 
-1. **组描述符写回** — 将内存中的 `GroupDescInner` 变更写回到磁盘上的 `Ext4GroupDescDisk`，同时更新其 `checksum` (crc16) 和位图校验和
-2. **超级块写回** — 将 `SuperBlockInner` 的 `free_*_count` 写回磁盘并更新超级块 `checksum`
-3. **验证 inode 校验和** — 确认当前的 inode 校验和修复是否正确
+## 已修复的陷阱 / 上下文切换 / syscall bug
+
+按排查顺序，一共修了 5 个：
+
+1. **`trap.S` `run_user` 的 sscratch/sp 写错**（第一次进用户态）：
+   - 用户 sp 存进 `t2`（=x7），被后面的 `ld x7, 152(a0)` 覆盖；
+   - `csrw sscratch, t2` 设成垃圾；`sp` 从没切成用户栈。
+   - 修：删 `ld t2,24(a0)`/`csrw sscratch,t2`，在 `a0` 被覆盖前加 `ld sp,24(a0)`。
+
+2. **ecall 后 sepc 未 +4**：aarch64 的 `svc` 硬件自动 PC+4，RISC-V 的 `ecall` 不会。修：`__trap_from_user` 里 scause==8 时 elr+4。
+
+3. **`HANDLE_KERNEL_SYNC` 一直是 None（handler 没装好）** —— 这才是最初 panic 的真正根因：
+   - `arch/riscv64/src/base/trap/handler.rs` 的 `static mut HANDLE_*: Option<TrapFn>` 在 rlib 多 codegen-unit 下被复制，`set_trap_fns` 写的副本和 `trap_handler` 读的副本不是同一个。
+   - 修：改成不可变 `static AtomicUsize` + `store/load` + `transmute`。
+
+4. **原生/Linux syscall 无区分**：rv 的 `ecall` 没有 svc 立即数，`esr_el1_read()` 合成的 svc_imm 恒为 0，导致所有 ecall 都被当成 Linux syscall 反射。
+   - 早期使用 `a6 == 1` 做区分，实测会误判 Linux syscall。现在由 qlibc 和 liblinux 将原生调用的 `a7` 最高位置 1，内核识别并去掉该标记。
+
+5. **`switch.S` 的 TaskContext 布局错位（tf_ptr=0）**：
+   - `elf_loader`(common) 按 aarch64 布局假设 `0x08=x19`、`0x10=x20`，但 riscv64 的 `switch.S` 把 callee-saved 按 `s0,s1,s2,...` 顺序排，导致 `get_tf_ptr()`(读 x20) 拿到 0。
+   - 修：`switch.S` 改成 `s3(x19)→0x08`、`s4(x20)→0x10`，并把 satp 存/恢复到 `0x78`（PA 与 satp 编码互转）。
+
+## 已修复：页表管理（Sv39 版本）
+
+`common/src/kernel/bmm/mod.rs` 的 `create_kernel_mapped_page_table` 原来硬编码 aarch64 的 4 级页表描述符。已给 riscv64 加了一份 Sv39 版本（`#[cfg(target_arch = "riscv64")]`），用 `get_entry_at_level_mut(vpn, 1)` 建 2MB 超级页：
+
+- RAM 512MB：0x8000_0000–0xA000_0000，256 个 2MB 超级页，RWX 内核态（identity）。
+- MMIO：PLIC 0x0C00_0000、UART+virtio 0x1000_0000，2MB 超级页，RW 内核态（不执行）。
+
+配合 `switch.S` 的 satp 切换（存/恢复在 0x78，PA 与 satp 编码互转），现在切到隔离页表不再崩，`thread_trampoline` 能拿到正确的 tf_ptr（`[tramp] enter tf=0x9fcc5e60`）。
+
+## 本轮修复
+
+- RV64 用户栈位于 Sv39 范围内，栈顶为 `0x7fff_f000`。trap 入口在使用临时寄存器前保存它们，返回时恢复 GPR、用户栈和 TLS。原生调用处理期间使用 `sstatus.SUM` 访问用户页。
+- 镜像的 bash 在 glibc 初始化时执行 RVV 指令。为支持它，内核启用了硬件支持的用户浮点和向量状态，并在调度和 `clone` 时保存状态，在 `exec` 时清理状态。向量寄存器长度最多支持 512 位。
+- 低地址上的 liblinux 映射会被 bash 的 `brk` 增长改写。RV64 将 liblinux 移到 `0x20_0020_0000`，BootInfo 使用独立的 `0x20_0000_0000` 页。
+- `clone` 和 `exec` 使用 Sv39 页表遍历复制用户页及权限。RV64 的 Linux `clone` 参数按 ABI 传递 TLS 和 child TID。串口读写使用 QEMU virt 的 NS16550。
+- liblinux 从内核获取单调时钟，避免 glibc 在以时间初始化 malloc 时循环。Linux 启动栈为 argv、环境、auxv 与 `AT_RANDOM` 留出空间。逐次 trap、syscall 和文件读取的临时日志已移除。
+
+## 当前边界
+
+- 本轮验证覆盖静态链接 Linux ELF。动态链接器、线程与信号语义仍待验证。
+- bash 能够通过串口执行输入命令。在当前 RV64 镜像中，默认启动未显示交互式提示符。
+- `CLOCK_REALTIME` 当前使用系统运行时间。`getrandom` 在请求非零字节时返回 `ENOSYS`，`AT_RANDOM` 仍使用既有的固定启动字节。
+- 内核堆仍为 8 MiB。RV64 镜像使用 strip 后的 bash，约 1.89 MB。`sudo` 保留既有的 64 KiB ELF 缓冲上限。

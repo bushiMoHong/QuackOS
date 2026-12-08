@@ -41,6 +41,7 @@
 //! | 27 | sys_cspace_revoke          | cptr          | –          | –         | –         |
 //! | 28 | sys_cspace_move            | src_cptr      | dest_cptr  | –         | –         |
 //! | 29 | sys_cspace_delete          | cptr          | –          | –         | –         |
+//! | 30 | sys_monotonic_time_ns      | –             | –          | –         | –         |
 
 use super::{LinuxContext, TrapFrame};
 
@@ -146,6 +147,7 @@ pub fn native_syscall_dispatch(nr: u64, tf: &mut TrapFrame) {
         27 => sys_cspace_revoke(tf),
         28 => sys_cspace_move(tf),
         29 => sys_cspace_delete(tf),
+        30 => tf.general.x0 = crate::arch::base::timer::get_time_ns(),
         _  => {
             tf.general.x0 = (-ENOSYS) as usize;
         }
@@ -676,7 +678,13 @@ fn sys_linux_syscall_done(tf: &mut TrapFrame) {
     // Restore the original Linux program context (u64 → usize casts are
     // no-ops on AArch64 where both types are 64-bit).
     tf.elr = ctx.elr as usize; // ELR already points past SVC (hardware saves PC+4)
-    tf.spsr = ctx.spsr as usize;
+    #[cfg(target_arch = "aarch64")]
+    { tf.spsr = ctx.spsr as usize; }
+    #[cfg(target_arch = "riscv64")]
+    {
+        tf.spsr = crate::arch::base::trap::extensions::restored_user_status(ctx.spsr as usize);
+        tf.tpidr = ctx.x12 as usize;
+    }
     tf.sp = ctx.sp as usize;
     tf.general.x0 = return_value;
     tf.general.x1  = ctx.x1  as usize; tf.general.x2  = ctx.x2  as usize;
@@ -1027,6 +1035,8 @@ fn sys_clone(tf: &mut TrapFrame) {
         t.parent_tid = Some(tid);
         t.linux_handler_pc = Some(handler_pc);
         t.linux_save_area  = Some(save_area_va);
+        #[cfg(target_arch = "riscv64")]
+        unsafe { t.user_extensions.save(); }
     });
 
     // ── 11. CLONE_CHILD_SETTID — write child TID into child's memory ───
@@ -1067,7 +1077,7 @@ fn sys_exec(tf: &mut TrapFrame) {
     use crate::usr::proc::elf_loader;
     use alloc::vec;
 
-    const BOOTINFO_VA: usize = 0x22b000; // must match elf_loader::BOOTINFO_VA
+    use elf_loader::BOOTINFO_VA;
 
     let elf_ptr      = tf.general.x0;
     let elf_len      = tf.general.x1;
@@ -1133,17 +1143,21 @@ fn sys_exec(tf: &mut TrapFrame) {
     let current_tid = crate::kernel::sche::current_thread();
     let old_asid_val = crate::kernel::sche::with_thread(current_tid, |t| t.asid).unwrap_or(0);
 
-    // Verify old_asid is NOT bash's ASID (bash = tid 0x10001, asid = 0x10000)
+    #[cfg(target_arch = "aarch64")]
     if old_asid_val == 0x10000 {
         crate::print_uart("\n*** BUG: sys_exec freeing bash's AS! old_asid=0x10000 ***\n");
         loop { unsafe { core::arch::asm!("wfi"); } }
     }
 
-    if old_asid_val != 0 {
-        let old_asid = bmm::AddressSpaceId(old_asid_val);
-        let _ = bmm::with_page_table_mut(old_asid, |old_pt| {
+    let old_asid = bmm::AddressSpaceId(old_asid_val);
+    if !matches!(
+        bmm::with_page_table_mut(old_asid, |old_pt| {
             bmm::clone_user_range(old_pt, &mut pt, lib_start, lib_end)
-        });
+        }),
+        Some(Ok(()))
+    ) {
+        tf.general.x0 = (-ENOMEM) as usize;
+        return;
     }
 
     // Load the new Linux ELF into the page table
@@ -1153,7 +1167,6 @@ fn sys_exec(tf: &mut TrapFrame) {
         tf.general.x0 = (-EINVAL) as usize;
         return;
     }
-    // crate::print_uart("[exec] ELF loaded OK\n");
 
     // Map BootInfo page + user stack
     elf_loader::map_bootinfo_page(&mut pt);
@@ -1193,7 +1206,18 @@ fn sys_exec(tf: &mut TrapFrame) {
 
     // Overwrite TrapFrame to restart into liblinux _start
     tf.elr = lib_entry;
-    tf.spsr = 0; // EL0t
+    #[cfg(target_arch = "aarch64")]
+    { tf.spsr = 0; }
+    #[cfg(target_arch = "riscv64")]
+    {
+        use crate::arch::base::trap::extensions::{initial_user_status, UserExtensions};
+        unsafe {
+            UserExtensions::ZERO.restore();
+            core::arch::asm!("fence.i");
+        }
+        tf.spsr = initial_user_status();
+        tf.tpidr = 0;
+    }
     tf.sp = stack_top;
     tf.general.x0 = 0;
     tf.general.x1  = 0; tf.general.x2  = 0; tf.general.x3  = 0;
@@ -1215,6 +1239,7 @@ fn sys_exec(tf: &mut TrapFrame) {
 
     crate::arch::base::cpu::set_page_table_root(new_ttbr0);
 
+    #[cfg(target_arch = "aarch64")]
     // Detach liblinux PTEs from the old page table BEFORE freeing it.
     if old_asid_val != 0 {
         let old_asid = bmm::AddressSpaceId(old_asid_val);
@@ -1319,7 +1344,7 @@ fn sys_console_write(tf: &mut TrapFrame) {
     let n = len.min(4096);
     for i in 0..n {
         let byte = unsafe { core::ptr::read_volatile((buf_ptr as *const u8).add(i)) };
-        unsafe { core::ptr::write_volatile(0x09000000 as *mut u8, byte); }
+        super::uart_putc(byte);
     }
     tf.general.x0 = n;
 }
@@ -1331,24 +1356,36 @@ fn sys_console_write(tf: &mut TrapFrame) {
 /// Returns the number of bytes read (0 when the FIFO is empty — the caller
 /// is expected to yield and retry for blocking semantics).
 fn sys_console_read(tf: &mut TrapFrame) {
-    const UART_DR: *const u32 = 0x0900_0000 as *const u32;
-    const UART_FR: *const u32 = 0x0900_0018 as *const u32;
-    const FR_RXFE: u32 = 1 << 4;
-
     let buf_ptr = tf.general.x0;
     let len = tf.general.x1.min(4096);
 
     let mut n = 0usize;
     while n < len {
-        let fr = unsafe { core::ptr::read_volatile(UART_FR) };
-        if fr & FR_RXFE != 0 {
-            break;
-        }
-        let byte = (unsafe { core::ptr::read_volatile(UART_DR) } & 0xFF) as u8;
+        let Some(byte) = uart_try_read() else { break; };
         unsafe { core::ptr::write_volatile((buf_ptr as *mut u8).add(n), byte); }
         n += 1;
     }
     tf.general.x0 = n;
+}
+
+#[cfg(target_arch = "aarch64")]
+fn uart_try_read() -> Option<u8> {
+    const UART_DR: *const u32 = 0x0900_0000 as *const u32;
+    const UART_FR: *const u32 = 0x0900_0018 as *const u32;
+    unsafe {
+        (core::ptr::read_volatile(UART_FR) & (1 << 4) == 0)
+            .then(|| core::ptr::read_volatile(UART_DR) as u8)
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+fn uart_try_read() -> Option<u8> {
+    const UART_RBR: *const u8 = 0x1000_0000 as *const u8;
+    const UART_LSR: *const u8 = 0x1000_0005 as *const u8;
+    unsafe {
+        (core::ptr::read_volatile(UART_LSR) & 1 != 0)
+            .then(|| core::ptr::read_volatile(UART_RBR))
+    }
 }
 
 // ---------------------------------------------------------------------------

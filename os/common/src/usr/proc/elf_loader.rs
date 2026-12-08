@@ -35,7 +35,13 @@ use crate::usr::task::{TaskId, TaskManager};
 // ---------------------------------------------------------------------------
 
 /// Default top of the user stack (grows down from here).
+///
+/// aarch64 用 48-bit VA 的 Linux 惯例地址；RISC-V 是 Sv39（39-bit），
+/// 用户态地址空间到 0x8000_0000（root[1] 顶部），栈放在其下方。
+#[cfg(target_arch = "aarch64")]
 pub const USER_STACK_TOP: usize = 0x7FFF_FFF1_0000;
+#[cfg(target_arch = "riscv64")]
+pub const USER_STACK_TOP: usize = 0x7FFF_F000; // 2GB 用户空间顶部（0x8000_0000 以下）
 /// Default number of 4 KiB pages for the initial user stack.
 pub const USER_STACK_PAGES: usize = 32; // 128 KiB
 /// Default bottom of the user stack.
@@ -47,7 +53,10 @@ pub const USER_STACK_BOTTOM: usize = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SI
 /// Placed at a dedicated page well past the end of liblinux's .bss so that
 /// the entire BootInfo (including the argv buffer) lives on a clean page
 /// with no code to corrupt.
+#[cfg(not(target_arch = "riscv64"))]
 pub const BOOTINFO_VA: usize = 0x22b000;
+#[cfg(target_arch = "riscv64")]
+pub const BOOTINFO_VA: usize = 0x20_0000_0000;
 
 // ---------------------------------------------------------------------------
 // Page-table helpers

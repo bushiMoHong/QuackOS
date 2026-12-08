@@ -245,7 +245,10 @@ pub fn sys_execve(task: &TaskStruct, path_ptr: usize, argv_ptr: usize, _envp_ptr
         argv_buf: [u8; 2048],
         cwd: [u8; 256],
     }
+    #[cfg(target_arch = "aarch64")]
     let stack_top = 0x7FFF_FFF1_0000usize;
+    #[cfg(target_arch = "riscv64")]
+    let stack_top = 0x7FFF_F000usize; // 2GB 用户空间顶部
     let bootinfo_addr = buf_addr + buf_size;
 
     // Collect argv into the bootinfo buffer (null-separated strings)

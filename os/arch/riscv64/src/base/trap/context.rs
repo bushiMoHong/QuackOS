@@ -6,7 +6,7 @@
 /// 通用寄存器（与 aarch64 的 `GeneralRegs` 字段名一致：x0–x30）。
 ///
 /// RISC-V 有 x0–x31 共 32 个寄存器，这里按 aarch64 的字段命名 x0–x30 保存，
-/// x31（帧指针）不单独暴露。字段顺序与 `trap.S` 的栈布局对应。
+/// 字段顺序和寄存器映射见 `trap.S`。
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
 #[repr(C)]
 pub struct GeneralRegs {
@@ -136,6 +136,11 @@ impl UserContext {
         extern "C" {
             fn run_user(ctx: &mut UserContext);
         }
+        self.spsr = if self.spsr == 0 {
+            super::extensions::initial_user_status()
+        } else {
+            super::extensions::restored_user_status(self.spsr)
+        };
         unsafe { run_user(self) }
     }
 }
@@ -159,9 +164,15 @@ impl TrapFrame {
 
     /// 读取「合成 ESR」——把 RISC-V scause 翻译成 AArch64 ESR_EL1 格式，
     /// 使上层 `common` 的 `from_aarch64_esr` 无需改动即可解码。
+    ///
+    /// RISC-V 的原生 syscall 使用 a7 最高位作为标记，a6 保持 Linux ABI 的语义。
     #[inline]
     pub fn esr(&self) -> u64 {
-        super::regs::esr_el1_read()
+        let mut esr = super::regs::esr_el1_read();
+        if esr >> 26 == 0b010101 && self.general.x8 & (1 << 63) != 0 {
+            esr |= 1; // svc_imm = 1（native syscall）
+        }
+        esr
     }
 }
 

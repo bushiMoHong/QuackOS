@@ -15,16 +15,18 @@ pub fn sys_uname(buf_ptr: usize) -> u64 {
         // release = "5.0.0"
         let release = b"5.0.0\0";
         core::ptr::copy_nonoverlapping(release.as_ptr(), p.add(130), release.len());
-        // machine = "aarch64"
+        #[cfg(target_arch = "aarch64")]
         let machine = b"aarch64\0";
+        #[cfg(target_arch = "riscv64")]
+        let machine = b"riscv64\0";
         core::ptr::copy_nonoverlapping(machine.as_ptr(), p.add(260), machine.len());
     }
     0
 }
 
 /// getrandom — syscall 278 (stub)
-pub fn sys_getrandom(_buf: usize, _len: usize, _flags: usize) -> u64 {
-    0
+pub fn sys_getrandom(_buf: usize, len: usize, _flags: usize) -> u64 {
+    if len == 0 { 0 } else { -crate::errno::ENOSYS as u64 }
 }
 
 /// getcwd — syscall 17
@@ -49,12 +51,12 @@ pub fn sys_getcwd(task: &crate::task::TaskStruct, buf: usize, size: usize) -> u6
     (cwd_len + 1) as u64
 }
 
-/// getpgid(pid) — syscall 154
+/// getpgid(pid) — syscall 155
 pub fn sys_getpgid(pid: usize, task_pid: u64) -> u64 {
     if pid == 0 { task_pid } else { task_pid }
 }
 
-/// setpgid(pid, pgid) — syscall 155
+/// setpgid(pid, pgid) — syscall 154
 #[allow(unused_variables)]
 pub fn sys_setpgid(pid: usize, pgid: usize) -> u64 {
     0

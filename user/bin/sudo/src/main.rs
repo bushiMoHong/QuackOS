@@ -48,8 +48,11 @@ fn arg_bytes(argv: *const *const u8, idx: usize) -> &'static [u8] {
 }
 
 /// Fixed virtual address where the kernel writes BootInfo.
-const BOOTINFO_ADDR: usize = 0x22b000;
+use qlibc::fs::BOOTINFO_VA as BOOTINFO_ADDR;
+#[cfg(target_arch = "aarch64")]
 const USER_STACK_TOP: usize = 0x7fff_fff1_0000;
+#[cfg(target_arch = "riscv64")]
+const USER_STACK_TOP: usize = 0x7fff_f000;
 
 /// BootInfo struct — must match kernel / liblinux definition.
 #[repr(C)]

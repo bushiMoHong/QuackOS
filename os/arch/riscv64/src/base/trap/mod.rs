@@ -3,6 +3,7 @@
 pub mod consts;
 pub mod context;
 pub mod handler;
+pub mod extensions;
 pub mod regs;
 pub mod syndrome;
 
@@ -20,11 +21,12 @@ global_asm!(include_str!("trap.S"));
 /// 初始化异常向量表（写 stvec）并初始化 PLIC。
 pub unsafe fn init() {
     extern "C" {
-        fn __trap_from_user();
+        fn __trap_from_kernel();
     }
     // 写入 stvec（低 2 位为 0 表示 direct 模式）
-    core::arch::asm!("csrw stvec, {}", in(reg) __trap_from_user as *const () as usize);
+    core::arch::asm!("csrw stvec, {}", in(reg) __trap_from_kernel as *const () as usize);
 
+    extensions::init();
     crate::base::gic::gic_init();
 }
 
