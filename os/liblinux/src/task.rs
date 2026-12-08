@@ -49,8 +49,8 @@ pub struct TaskStruct {
     pub egid: u32,
     /// Next free virtual address for mmap (simple bump allocator).
     pub mmap_base: usize,
-    /// Console termios state (kernel struct termios, 36 bytes).
-    pub termios: [u8; 36],
+    /// Console terminal settings shared by termios and termios2 ioctls.
+    pub termios: crate::fs::ConsoleTermios,
     /// Pending canonical-mode input line (delivered across short reads).
     pub line_buf: [u8; 4096],
     pub line_len: usize,
@@ -79,7 +79,7 @@ impl TaskStruct {
             gid: 1000,
             egid: 1000,
             mmap_base: 0x0001_0000_0000, // 4 GB, well above program segments
-            termios: crate::fs::DEFAULT_TERMIOS,
+            termios: crate::fs::ConsoleTermios::DEFAULT,
             line_buf: [0; 4096],
             line_len: 0,
             line_pos: 0,

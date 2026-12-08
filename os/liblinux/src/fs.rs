@@ -5,7 +5,7 @@
 //! fds 0/1/2 are pre-reserved as UART-backed Console (tty) entries.
 
 use crate::errno;
-use crate::fd_table::FdKind;
+use crate::fd_table::{FdKind, MAX_FDS};
 use crate::ipc;
 use crate::task::TaskStruct;
 
@@ -57,7 +57,7 @@ pub fn sys_read(_task: &mut TaskStruct, fd: usize, buf_ptr: usize, count: usize)
     match _task.fd_table.get(fd) {
         Some(FdKind::Console) => {
             if count == 0 { return 0; }
-            let lflag = termios_lflag(&_task.termios);
+            let lflag = _task.termios.lflag;
             if lflag & 0x0002 != 0 {
                 console_read_canonical(_task, buf_ptr, count)
             } else {
@@ -145,6 +145,10 @@ const TCGETS: usize     = 0x5401;
 const TCSETS: usize     = 0x5402;
 const TCSETSW: usize    = 0x5403;
 const TCSETSF: usize    = 0x5404;
+const TCGETS2: usize    = 0x802c_542a;
+const TCSETS2: usize    = 0x402c_542b;
+const TCSETSW2: usize   = 0x402c_542c;
+const TCSETSF2: usize   = 0x402c_542d;
 const TIOCGWINSZ: usize = 0x5413;
 const TIOCSWINSZ: usize = 0x5414;
 const TIOCGPGRP: usize  = 0x540F;
@@ -154,22 +158,39 @@ const TIOCSPGRP: usize  = 0x5410;
 const ICRNL: u32 = 0x0100; // c_iflag: translate CR → NL on input
 const ECHO:  u32 = 0x0008; // c_lflag: echo input characters
 
-/// Kernel struct termios (36 bytes): c_iflag, c_oflag, c_cflag, c_lflag
-/// (4×u32 LE), c_line (u8), c_cc[19].
-pub const DEFAULT_TERMIOS: [u8; 36] = [
-    0x00, 0x05, 0x00, 0x00, // c_iflag: ICRNL|IXON
-    0x05, 0x00, 0x00, 0x00, // c_oflag: OPOST|ONLCR
-    0xBF, 0x04, 0x00, 0x00, // c_cflag: B38400|CS8|CREAD|HUPCL
-    0x3B, 0x8A, 0x00, 0x00, // c_lflag: ISIG|ICANON|ECHO|ECHOE|ECHOK|ECHOCTL|ECHOKE|IEXTEN
-    0x00,                   // c_line
-    // c_cc: Linux INIT_C_CC (VINTR=^C, VERASE=DEL, VEOF=^D, VMIN=1, ...)
-    0x03, 0x1C, 0x7F, 0x15, 0x04, 0x00, 0x01, 0x00,
-    0x11, 0x13, 0x1A, 0x00, 0x12, 0x0F, 0x17, 0x16,
-    0x00, 0x00, 0x00,
-];
+/// Linux asm-generic termios2. The legacy termios ioctls use its first 36 bytes.
+#[repr(C)]
+pub struct ConsoleTermios {
+    iflag: u32,
+    oflag: u32,
+    cflag: u32,
+    lflag: u32,
+    line: u8,
+    cc: [u8; 19],
+    ispeed: u32,
+    ospeed: u32,
+}
 
-fn termios_iflag(t: &[u8; 36]) -> u32 { u32::from_le_bytes(t[0..4].try_into().unwrap()) }
-fn termios_lflag(t: &[u8; 36]) -> u32 { u32::from_le_bytes(t[12..16].try_into().unwrap()) }
+impl ConsoleTermios {
+    pub const DEFAULT: Self = Self {
+        iflag: ICRNL | 0x0400, // IXON
+        oflag: 0x0005, // OPOST | ONLCR
+        cflag: 0x04bf, // B38400 | CS8 | CREAD | HUPCL
+        lflag: 0x8a3b, // ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN
+        line: 0,
+        cc: [
+            0x03, 0x1c, 0x7f, 0x15, 0x04, 0x00, 0x01, 0x00,
+            0x11, 0x13, 0x1a, 0x00, 0x12, 0x0f, 0x17, 0x16,
+            0x00, 0x00, 0x00,
+        ],
+        ispeed: 38_400,
+        ospeed: 38_400,
+    };
+}
+
+const TERMIOS_LEN: usize = core::mem::offset_of!(ConsoleTermios, ispeed);
+const TERMIOS2_LEN: usize = core::mem::size_of::<ConsoleTermios>();
+const _: () = assert!(TERMIOS_LEN == 36 && TERMIOS2_LEN == 44);
 
 /// Canonical (line-edited) console read.  Builds a full line in the task's
 /// pending buffer — handling erase and echo locally — and only delivers
@@ -188,8 +209,8 @@ fn console_read_canonical(task: &mut TaskStruct, buf_ptr: usize, count: usize) -
         return n as u64;
     }
 
-    let iflag = termios_iflag(&task.termios);
-    let lflag = termios_lflag(&task.termios);
+    let iflag = task.termios.iflag;
+    let lflag = task.termios.lflag;
     let echo_on = lflag & ECHO != 0;
 
     let mut line = [0u8; 4096];
@@ -256,8 +277,8 @@ fn console_read_canonical(task: &mut TaskStruct, buf_ptr: usize, count: usize) -
 /// Raw-mode console read: deliver bytes as they arrive, no line editing.
 /// ICRNL/ECHO are still honored if the application left them enabled.
 fn console_read_raw(task: &mut TaskStruct, buf_ptr: usize, count: usize) -> u64 {
-    let iflag = termios_iflag(&task.termios);
-    let lflag = termios_lflag(&task.termios);
+    let iflag = task.termios.iflag;
+    let lflag = task.termios.lflag;
     let len = count.min(4096);
     let mut tmp = [0u8; 4096];
     loop {
@@ -295,21 +316,30 @@ fn console_read_raw(task: &mut TaskStruct, buf_ptr: usize, count: usize) -> u64 
 
 fn console_ioctl(task: &mut TaskStruct, request: usize, arg: usize) -> isize {
     match request {
-        TCGETS => {
-            // glibc's tcgetattr passes a 36-byte stack buffer — writing more
-            // smashes the caller's stack canary.
-            if arg != 0 {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(task.termios.as_ptr(), arg as *mut u8, 36);
-                }
+        TCGETS | TCGETS2 => {
+            if arg == 0 {
+                return -errno::EFAULT;
+            }
+            let len = if request == TCGETS { TERMIOS_LEN } else { TERMIOS2_LEN };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (&raw const task.termios).cast::<u8>(), arg as *mut u8, len,
+                );
             }
             0
         }
-        TCSETS | TCSETSW | TCSETSF => {
-            if arg != 0 {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(arg as *const u8, task.termios.as_mut_ptr(), 36);
-                }
+        TCSETS | TCSETSW | TCSETSF | TCSETS2 | TCSETSW2 | TCSETSF2 => {
+            if arg == 0 {
+                return -errno::EFAULT;
+            }
+            let len = match request {
+                TCSETS | TCSETSW | TCSETSF => TERMIOS_LEN,
+                _ => TERMIOS2_LEN,
+            };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    arg as *const u8, (&raw mut task.termios).cast::<u8>(), len,
+                );
             }
             0
         }
@@ -333,6 +363,98 @@ fn console_ioctl(task: &mut TaskStruct, request: usize, arg: usize) -> isize {
         }
         TIOCSPGRP => 0,
         _ => (-crate::errno::ENOTTY) as isize,
+    }
+}
+
+/// pselect6 uses three optional fd sets for read, write and exceptional events.
+/// Signal masks follow the current liblinux signal stubs.
+pub fn sys_pselect6(task: &TaskStruct, nfds: usize, sets: [usize; 3], timeout: usize) -> u64 {
+    if nfds > MAX_FDS {
+        return -errno::EINVAL as u64;
+    }
+
+    const NS_PER_SEC: u64 = 1_000_000_000;
+    let deadline = if timeout == 0 {
+        None
+    } else {
+        let ts = timeout as *const i64;
+        let (sec, nsec) = unsafe { (ts.read(), ts.add(1).read()) };
+        if sec < 0 || !(0..NS_PER_SEC as i64).contains(&nsec) {
+            return -errno::EINVAL as u64;
+        }
+        let duration = (sec as u64).saturating_mul(NS_PER_SEC).saturating_add(nsec as u64);
+        Some(crate::native::monotonic_time_ns().saturating_add(duration))
+    };
+
+    const WORD_BITS: usize = u64::BITS as usize;
+    const SET_WORDS: usize = MAX_FDS.div_ceil(WORD_BITS);
+    let words = nfds.div_ceil(WORD_BITS);
+    let mut requested = [[0u64; SET_WORDS]; 3];
+    for (ptr, set) in sets.into_iter().zip(requested.iter_mut()) {
+        if ptr != 0 {
+            unsafe { core::ptr::copy_nonoverlapping(ptr as *const u64, set.as_mut_ptr(), words); }
+        }
+    }
+
+    loop {
+        let mut ready = [[0u64; SET_WORDS]; 3];
+        let mut console_ready = None;
+        let mut count = 0;
+        for fd in 0..nfds {
+            let word = fd / WORD_BITS;
+            let bit = 1 << (fd % WORD_BITS);
+            let [read, write, exception] = requested.each_ref().map(|set| set[word] & bit != 0);
+            if !read && !write && !exception {
+                continue;
+            }
+            let Some(kind) = task.fd_table.get(fd) else {
+                return -errno::EBADF as u64;
+            };
+            let (readable, writable) = match kind {
+                FdKind::Console => (
+                    read && *console_ready.get_or_insert_with(|| {
+                        task.line_pos < task.line_len || crate::native::console_read_ready()
+                    }),
+                    true,
+                ),
+                FdKind::File(_) => (true, true),
+                FdKind::PipeRead(idx) => (
+                    task.pipes[idx].as_ref().is_some_and(|pipe| pipe.byte_count > 0 || pipe.writers == 0),
+                    false,
+                ),
+                FdKind::PipeWrite(idx) => (
+                    false,
+                    task.pipes[idx].as_ref().is_some_and(|pipe| pipe.byte_count < pipe.buf.len() || pipe.readers == 0),
+                ),
+                FdKind::Free => (false, false),
+            };
+            if read && readable {
+                ready[0][word] |= bit;
+                count += 1;
+            }
+            if write && writable {
+                ready[1][word] |= bit;
+                count += 1;
+            }
+        }
+
+        let remaining = deadline.map(|end| end.saturating_sub(crate::native::monotonic_time_ns()));
+        if count != 0 || remaining == Some(0) {
+            for (ptr, set) in sets.into_iter().zip(ready.iter()) {
+                if ptr != 0 {
+                    unsafe { core::ptr::copy_nonoverlapping(set.as_ptr(), ptr as *mut u64, words); }
+                }
+            }
+            if let Some(ns) = remaining {
+                let ts = timeout as *mut u64;
+                unsafe {
+                    ts.write(ns / NS_PER_SEC);
+                    ts.add(1).write(ns % NS_PER_SEC);
+                }
+            }
+            return count;
+        }
+        unsafe { crate::native::yield_cpu(); }
     }
 }
 
@@ -557,39 +679,72 @@ pub fn sys_newfstatat(task: &TaskStruct, dfd: usize, path_ptr: usize, statbuf_pt
         return sys_fstat_fd(task, dfd, statbuf_ptr);
     }
 
-    let mut path = [0u8; 256];
-    let len = unsafe {
-        let mut l = 0;
-        while l < 256 {
-            let b = *((path_ptr as *const u8).add(l));
-            if b == 0 { break; }
-            path[l] = b;
-            l += 1;
-        }
-        l
-    };
-    let path_str = core::str::from_utf8(&path[..len]).unwrap_or("/");
+    if path_ptr == 0 {
+        return -errno::EFAULT as u64;
+    }
+    let first = unsafe { (path_ptr as *const u8).read() };
+    if first == 0 {
+        return -errno::ENOENT as u64;
+    }
 
-    match ipc::fs_open(path_str) {
+    const AT_FDCWD: i32 = -100;
+    let mut path = [0u8; ipc::FS_OPEN_PATH_MAX];
+    let mut len = 0;
+    if dfd as i32 == AT_FDCWD && first != b'/' {
+        let cwd = task.cwd.split(|&byte| byte == 0).next().unwrap_or_default();
+        len = cwd.len();
+        if len >= path.len() {
+            return -errno::ENAMETOOLONG as u64;
+        }
+        path[..len].copy_from_slice(cwd);
+        if !cwd.ends_with(b"/") {
+            path[len] = b'/';
+            len += 1;
+        }
+    }
+
+    let mut src = path_ptr as *const u8;
+    loop {
+        let byte = unsafe { src.read() };
+        if byte == 0 {
+            break;
+        }
+        if len == path.len() {
+            return -errno::ENAMETOOLONG as u64;
+        }
+        path[len] = byte;
+        len += 1;
+        src = unsafe { src.add(1) };
+    }
+    let Ok(path) = core::str::from_utf8(&path[..len]) else {
+        return -errno::EINVAL as u64;
+    };
+
+    match ipc::fs_open(path) {
         Ok(fid) => {
-            let ret = match ipc::fs_fstat(fid) {
-                Ok(size) => {
-                    unsafe {
-                        core::ptr::write_bytes(statbuf_ptr as *mut u8, 0, 128);
-                        *((statbuf_ptr + 16) as *mut u32) = 0x8000 | 0o644;
-                        *((statbuf_ptr + 20) as *mut u32) = 1;
-                        *((statbuf_ptr + 48) as *mut u64) = size;
-                        *((statbuf_ptr + 56) as *mut u32) = 4096;
-                    }
-                    0
-                }
-                Err(e) => (-e as u64),
-            };
+            let ret = write_file_stat(fid, statbuf_ptr);
             ipc::fs_close(fid).ok();
             ret
         }
-        Err(e) => (-e as u64),
+        Err(e) => -e as u64,
     }
+}
+
+fn write_file_stat(fid: u64, statbuf: usize) -> u64 {
+    let stat = match ipc::fs_fstat(fid) {
+        Ok(stat) => stat,
+        Err(e) => return -e as u64,
+    };
+    // Linux asm-generic stat is shared by AArch64 and RV64.
+    unsafe {
+        core::ptr::write_bytes(statbuf as *mut u8, 0, 128);
+        *((statbuf + 8) as *mut u64) = stat.ino;
+        *((statbuf + 16) as *mut u32) = stat.mode;
+        *((statbuf + 20) as *mut u32) = stat.nlink;
+        *((statbuf + 48) as *mut u64) = stat.size;
+        *((statbuf + 56) as *mut u32) = stat.blksize;
+    }
+    0
 }
 
 /// Write stat to user buffer (shared by fstat and newfstatat Console path).
@@ -605,21 +760,7 @@ fn sys_fstat_fd(task: &TaskStruct, fd: usize, statbuf_ptr: usize) -> u64 {
             }
             0
         }
-        Some(FdKind::File(fid)) => {
-            match ipc::fs_fstat(fid) {
-                Ok(size) => {
-                    unsafe {
-                        core::ptr::write_bytes(statbuf_ptr as *mut u8, 0, 128);
-                        *((statbuf_ptr + 16) as *mut u32) = 0x8000 | 0o644;
-                        *((statbuf_ptr + 20) as *mut u32) = 1;
-                        *((statbuf_ptr + 48) as *mut u64) = size;
-                        *((statbuf_ptr + 56) as *mut u32) = 4096;
-                    }
-                    0
-                }
-                Err(e) => (-e as u64),
-            }
-        }
+        Some(FdKind::File(fid)) => write_file_stat(fid, statbuf_ptr),
         _ => (-errno::EBADF as u64),
     }
 }

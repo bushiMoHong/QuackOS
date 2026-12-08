@@ -34,6 +34,7 @@ const SYS_CSPACE_REVOKE:         u64 = 27;
 const SYS_CSPACE_MOVE:           u64 = 28;
 const SYS_CSPACE_DELETE:         u64 = 29;
 const SYS_MONOTONIC_TIME_NS:     u64 = 30;
+const SYS_CONSOLE_READ_READY:    u64 = 31;
 
 pub fn monotonic_time_ns() -> u64 {
     unsafe { svc1(SYS_MONOTONIC_TIME_NS, 0, 0, 0, 0) as u64 }
@@ -132,6 +133,10 @@ pub unsafe fn console_write(buf: *const u8, len: usize) -> isize {
 /// Drain pending UART RX bytes (non-blocking). Returns bytes read, 0 if none.
 pub unsafe fn console_read(buf: *mut u8, len: usize) -> isize {
     svc1(SYS_CONSOLE_READ, buf as usize, len, 0, 0) as isize
+}
+
+pub fn console_read_ready() -> bool {
+    unsafe { svc1(SYS_CONSOLE_READ_READY, 0, 0, 0, 0) != 0 }
 }
 
 pub unsafe fn mprotect_page(vaddr: usize, prot: usize) -> isize {

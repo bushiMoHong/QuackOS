@@ -13,20 +13,15 @@
 
 ### RV64 启动与验证
 
-QEMU virt 上，QuackOS 能挂载 ext4，启动静态链接的 RV64 bash，并通过串口执行命令。
+QEMU virt 上，QuackOS 能挂载 ext4，启动静态链接的 RV64 bash，并通过串口显示交互式提示符和执行命令。
 
 - 静态 glibc Linux 测试程序连续执行两次，均打印 `QUACK_LINUX_EXEC_OK`，bash 均读到退出码 `23`。
 - 独立汇编测试在 `clone` 和 `wait4` 前后检查 `t0/t1/t2/t6`、浮点寄存器和 RVV 寄存器。默认 CPU 配置和 `vlen=256` 均通过。
 - 重新编译了 7 个原生工具。通过串口运行了 `/bin/echo`、`/bin/ls /bin` 和 `/bin/sudo /bin/echo`。
-- `make rv` 和 `make arm` 构建通过。AArch64 QEMU 启动后通过 bash 内置 `echo` 冒烟验证。
+- `make rv` 和 `make arm` 构建通过。两种架构均验证了启动提示符、退格编辑、重复执行命令，以及切换目录后更新提示符。
 
-本机已更新 `bin/rv/bin` 的原生工具。工作区的 `image-rv.img` 保留原始内容，带新版工具的镜像副本可用以下命令启动。
+本机的 `image-rv.img` 已包含用新版 qlibc 编译的原生工具。用 `make run ARCH=rv` 启动。提示符修复随内核内嵌的 liblinux 构建。
 
-```sh
-make run ARCH=rv IMG_FILE=/tmp/quack-runtime-rv.img
-```
-
-原生 RV64 ABI 已更新。重新制作镜像前，可用 `./update-bin.sh rv --clean` 重新构建工具。
 - bash 必须 strip：6.4MB 未 strip 会 OOM（`HEAP_SIZE = 8MB`），strip 后 1.89MB 正常。
 
 ## 已修复的陷阱 / 上下文切换 / syscall bug
@@ -68,9 +63,14 @@ make run ARCH=rv IMG_FILE=/tmp/quack-runtime-rv.img
 - `clone` 和 `exec` 使用 Sv39 页表遍历复制用户页及权限。RV64 的 Linux `clone` 参数按 ABI 传递 TLS 和 child TID。串口读写使用 QEMU virt 的 NS16550。
 - liblinux 从内核获取单调时钟，避免 glibc 在以时间初始化 malloc 时循环。Linux 启动栈为 argv、环境、auxv 与 `AT_RANDOM` 留出空间。逐次 trap、syscall 和文件读取的临时日志已移除。
 
+## 串口提示符
+
+- 当前 RV64 bash 的 glibc 使用 `TCGETS2` 检测终端，并用 `TCSETSW2` 切换 readline 的输入模式。liblinux 支持 44 字节的 `termios2`，同时为旧版 ioctl 保留 36 字节的 `termios` 接口。
+- readline 通过 `pselect6` 等待输入。liblinux 查询 UART 接收状态，字符由后续的 `read` 读取。RV64 静态测试验证了终端设置、等待超时和无效文件描述符返回值。
+- `stat` 返回实际 inode 和文件类型，`newfstatat(AT_FDCWD, ...)` 相对于当前目录解析路径。bash 在 `cd /bin` 后显示 `/bin $ `，回到根目录后显示 `/ $ `。
+
 ## 当前边界
 
 - 本轮验证覆盖静态链接 Linux ELF。动态链接器、线程与信号语义仍待验证。
-- bash 能够通过串口执行输入命令。在当前 RV64 镜像中，默认启动未显示交互式提示符。
 - `CLOCK_REALTIME` 当前使用系统运行时间。`getrandom` 在请求非零字节时返回 `ENOSYS`，`AT_RANDOM` 仍使用既有的固定启动字节。
 - 内核堆仍为 8 MiB。RV64 镜像使用 strip 后的 bash，约 1.89 MB。`sudo` 保留既有的 64 KiB ELF 缓冲上限。

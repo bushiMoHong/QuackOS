@@ -550,6 +550,10 @@ impl FsServer {
                     Ok(stat) => {
                         resp[0..8].copy_from_slice(&0i64.to_le_bytes());
                         resp[8..16].copy_from_slice(&stat.size.to_le_bytes());
+                        resp[16..24].copy_from_slice(&stat.ino.to_le_bytes());
+                        resp[24..28].copy_from_slice(&u32::from(stat.mode).to_le_bytes());
+                        resp[28..32].copy_from_slice(&stat.nlink.to_le_bytes());
+                        resp[32..36].copy_from_slice(&stat.blksize.to_le_bytes());
                     }
                     Err(e) => {
                         resp[0..8].copy_from_slice(&(-(e as i64)).to_le_bytes());

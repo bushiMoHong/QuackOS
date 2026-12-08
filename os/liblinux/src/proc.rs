@@ -152,7 +152,7 @@ pub fn sys_execve(task: &TaskStruct, path_ptr: usize, argv_ptr: usize, _envp_ptr
 
     // Get file size
     let file_size = match crate::ipc::fs_fstat(fid) {
-        Ok(sz) => sz as usize,
+        Ok(stat) => stat.size as usize,
         Err(e) => {
             crate::ipc::fs_close(fid).ok();
             return (-e as u64);

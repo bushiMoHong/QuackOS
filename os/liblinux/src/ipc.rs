@@ -8,6 +8,7 @@ const FS_CHANNEL: u32 = 1;
 
 /// Maximum IPC message payload size (ShortPayload = 256 bytes).
 const IPC_MAX: usize = 256;
+pub(crate) const FS_OPEN_PATH_MAX: usize = IPC_MAX - 2;
 
 // ---------------------------------------------------------------------------
 // FS protocol constants (must match kernel's FsServer dispatch)
@@ -31,7 +32,7 @@ pub fn fs_open(path: &str) -> Result<u64, isize> {
     let mut req = [0u8; IPC_MAX];
     req[0] = OP_OPEN;
     req[1] = 0; // O_RDONLY
-    let n = path.as_bytes().len().min(IPC_MAX - 2);
+    let n = path.len().min(FS_OPEN_PATH_MAX);
     req[2..2 + n].copy_from_slice(&path.as_bytes()[..n]);
 
     let mut resp = [0u8; IPC_MAX];
@@ -121,8 +122,16 @@ pub fn fs_close(fid: u64) -> Result<(), isize> {
     Ok(())
 }
 
-/// Get file status (size).
-pub fn fs_fstat(fid: u64) -> Result<u64, isize> {
+pub struct FileStat {
+    pub size: u64,
+    pub ino: u64,
+    pub mode: u32,
+    pub nlink: u32,
+    pub blksize: u32,
+}
+
+/// Read the file size and metadata from the FsServer.
+pub fn fs_fstat(fid: u64) -> Result<FileStat, isize> {
     let mut req = [0u8; IPC_MAX];
     req[0] = OP_FSTAT;
     req[1..9].copy_from_slice(&fid.to_le_bytes());
@@ -133,7 +142,13 @@ pub fn fs_fstat(fid: u64) -> Result<u64, isize> {
     if ret < 0 { return Err(-ret); }
     let err = i64::from_le_bytes(resp[0..8].try_into().unwrap());
     if err < 0 { return Err(-err as isize); }
-    Ok(u64::from_le_bytes(resp[8..16].try_into().unwrap()))
+    Ok(FileStat {
+        size: u64::from_le_bytes(resp[8..16].try_into().unwrap()),
+        ino: u64::from_le_bytes(resp[16..24].try_into().unwrap()),
+        mode: u32::from_le_bytes(resp[24..28].try_into().unwrap()),
+        nlink: u32::from_le_bytes(resp[28..32].try_into().unwrap()),
+        blksize: u32::from_le_bytes(resp[32..36].try_into().unwrap()),
+    })
 }
 
 /// getdents64 — read directory entries.

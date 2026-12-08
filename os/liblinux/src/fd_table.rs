@@ -7,7 +7,7 @@
 pub type FsFid = u64;
 
 /// Maximum number of open files per process.
-const MAX_FDS: usize = 256;
+pub(crate) const MAX_FDS: usize = 256;
 
 /// What an fd refers to.
 #[derive(Clone, Copy, PartialEq)]

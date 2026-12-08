@@ -36,5 +36,6 @@ pub const EMLINK:  isize = 31;
 pub const EPIPE:   isize = 32;
 pub const EDOM:    isize = 33;
 pub const ERANGE:  isize = 34;
+pub const ENAMETOOLONG: isize = 36;
 pub const ENOSYS:  isize = 38;
 pub const ENOTSOCK: isize = 88;

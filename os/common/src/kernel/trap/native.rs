@@ -42,6 +42,7 @@
 //! | 28 | sys_cspace_move            | src_cptr      | dest_cptr  | –         | –         |
 //! | 29 | sys_cspace_delete          | cptr          | –          | –         | –         |
 //! | 30 | sys_monotonic_time_ns      | –             | –          | –         | –         |
+//! | 31 | sys_console_read_ready     | –             | –          | –         | –         |
 
 use super::{LinuxContext, TrapFrame};
 
@@ -148,6 +149,7 @@ pub fn native_syscall_dispatch(nr: u64, tf: &mut TrapFrame) {
         28 => sys_cspace_move(tf),
         29 => sys_cspace_delete(tf),
         30 => tf.general.x0 = crate::arch::base::timer::get_time_ns(),
+        31 => tf.general.x0 = uart_read_ready() as usize,
         _  => {
             tf.general.x0 = (-ENOSYS) as usize;
         }
@@ -1369,23 +1371,24 @@ fn sys_console_read(tf: &mut TrapFrame) {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn uart_try_read() -> Option<u8> {
-    const UART_DR: *const u32 = 0x0900_0000 as *const u32;
+fn uart_read_ready() -> bool {
     const UART_FR: *const u32 = 0x0900_0018 as *const u32;
-    unsafe {
-        (core::ptr::read_volatile(UART_FR) & (1 << 4) == 0)
-            .then(|| core::ptr::read_volatile(UART_DR) as u8)
-    }
+    unsafe { core::ptr::read_volatile(UART_FR) & (1 << 4) == 0 }
 }
 
 #[cfg(target_arch = "riscv64")]
-fn uart_try_read() -> Option<u8> {
-    const UART_RBR: *const u8 = 0x1000_0000 as *const u8;
+fn uart_read_ready() -> bool {
     const UART_LSR: *const u8 = 0x1000_0005 as *const u8;
-    unsafe {
-        (core::ptr::read_volatile(UART_LSR) & 1 != 0)
-            .then(|| core::ptr::read_volatile(UART_RBR))
-    }
+    unsafe { core::ptr::read_volatile(UART_LSR) & 1 != 0 }
+}
+
+fn uart_try_read() -> Option<u8> {
+    uart_read_ready().then(|| unsafe {
+        #[cfg(target_arch = "aarch64")]
+        { core::ptr::read_volatile(0x0900_0000 as *const u32) as u8 }
+        #[cfg(target_arch = "riscv64")]
+        { core::ptr::read_volatile(0x1000_0000 as *const u8) }
+    })
 }
 
 // ---------------------------------------------------------------------------
