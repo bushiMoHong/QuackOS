@@ -24,7 +24,7 @@
 //! The user-space mm server then decides what to do and calls back into
 //! the kernel via `map` / `unmap` / `grant` syscalls.
 
-use crate::arch::base::mm::page_table::PageTable;
+use crate::arch::base::mm::page_table::{PageTable, PageTableError};
 use crate::arch::base::mm::page_table::{tlb_invalidate, tlb_invalidate_addr};
 use crate::arch::base::mm::page_table::PTEFlags;
 use crate::arch::base::mm::page_table::PageTableEntry;
@@ -33,7 +33,7 @@ use crate::arch::base::mm::VirtPageNum;
 use crate::arch::base::mm::PhysAddr;
 use crate::arch::base::mm::PhysPageNum;
 use crate::arch::base::mm::{alloc_page, free_page};
-use crate::arch::base::config::PAGE_SIZE;
+use crate::arch::base::config::{PAGE_SIZE, USER_END};
 use spin::Mutex;
 
 use crate::kernel::trap::PageFaultCause;
@@ -120,6 +120,10 @@ impl MapFlags {
 // Mapping primitives — called by user-space mm via syscalls
 // ---------------------------------------------------------------------------
 
+pub(crate) fn is_user_address(addr: usize) -> bool {
+    addr <= USER_END
+}
+
 /// Map a virtual page to a physical frame in `addr_space`.
 ///
 /// # Arguments
@@ -136,6 +140,9 @@ pub fn map(
     paddr: usize,
     flags: MapFlags,
 ) -> Result<(), MapError> {
+    if flags.contains(MapFlags::USER) && !is_user_address(vaddr) {
+        return Err(MapError::InvalidArgument);
+    }
     let va = VirtAddr::from(vaddr);
     let vpn = VirtPageNum::from(va.floor());
     let ppn = PhysPageNum::from(PhysAddr::from(paddr));
@@ -145,8 +152,7 @@ pub fn map(
         return Err(MapError::AlreadyMapped);
     }
 
-    addr_space.page_table.map(vpn, ppn, flags.to_pte_flags());
-    tlb_invalidate_addr(va);
+    addr_space.page_table.map(vpn, ppn, flags.to_pte_flags())?;
     Ok(())
 }
 
@@ -193,8 +199,13 @@ pub fn grant(
     vaddr: usize,
     flags: MapFlags,
 ) -> Result<(), MapError> {
-    let paddr = unmap(src, vaddr)?;
-    map(dst, vaddr, paddr, flags)
+    let vpn = VirtPageNum::from(VirtAddr::from(vaddr).floor());
+    let pte = src.page_table.translate_vpn_to_pte(vpn)
+        .filter(|pte| pte.is_valid())
+        .ok_or(MapError::NotMapped)?;
+    map(dst, vaddr, PhysAddr::from(pte.ppn()).0, flags)?;
+    unmap(src, vaddr)?;
+    Ok(())
 }
 
 /// Remap (change permissions on) an already-mapped page.
@@ -338,6 +349,16 @@ pub enum MapError {
     InvalidArgument,
 }
 
+impl From<PageTableError> for MapError {
+    fn from(err: PageTableError) -> Self {
+        match err {
+            PageTableError::OutOfMemory => Self::OutOfMemory,
+            PageTableError::MappingConflict => Self::AlreadyMapped,
+            PageTableError::InvalidLevel => Self::InvalidArgument,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Kernel-mapped PageTable factory
 // ---------------------------------------------------------------------------
@@ -347,9 +368,7 @@ pub enum MapError {
 /// The new table contains:
 /// - L0[0] → L1 table
 /// - L1[0] → L2_LO table (VA 0x0–0x3FFF_FFFF: user pages + MMIO)
-/// - L1[1] → L2_MID table (VA 0x40000000–0x7FFF_FFFF)
-///   - L2_MID[*] = 512 × 2 MiB kernel-only identity blocks
-///   - Each block is replaced by an L3 table when user pages are mapped
+/// - L1[1] → L2_MID, with 2 MiB kernel-only blocks covering QEMU's RAM
 /// - L2_LO device blocks for GIC / UART / VirtIO
 ///
 /// User-space pages (L2_LO[0]-L2_LO[0x47]) start empty.
@@ -380,25 +399,16 @@ pub fn create_kernel_mapped_page_table() -> Result<PageTable, MapError> {
     let l1_table = unsafe { l1_ppn.get_pte_array_mut() };
     l1_table[0] = PageTableEntry::new_table(l2_lo_ppn);
 
-    // L1[1] → L2_MID table (replaces the old 1 GiB block).
-    //
-    // A 1 GiB block at L1 stops the hardware page-table walk, making it
-    // impossible to create fine-grained L3 mappings for user programs
-    // loaded in this VA range (0x4000_0000–0x7FFF_FFFF).
-    //
-    // Instead we place a table descriptor here and populate every L2 slot
-    // with a 2 MiB kernel-only identity block.  When user pages are later
-    // mapped via find_pte_create, the per-page mapping logic will replace
-    // the affected 2 MiB block with an L3 table descriptor automatically.
+    // Map the backed RAM only. The rest of L1[1] is available for 4 KiB pages.
     let l2_mid_pa = alloc_page().ok_or(MapError::OutOfMemory)?;
     let mut l2_mid_ppn = PhysPageNum::from(l2_mid_pa >> 12);
     unsafe { core::ptr::write_bytes((l2_mid_pa) as *mut u8, 0, PAGE_SIZE); }
     pt.track_frame(l2_mid_ppn);
     l1_table[1] = PageTableEntry::new_table(l2_mid_ppn);
 
-    // Fill L2_MID with 512 × 2 MiB identity blocks (kernel-only, EL0 no access).
+    // Fill L2_MID with 256 × 2 MiB identity blocks (512 MiB of RAM).
     let l2_mid = unsafe { l2_mid_ppn.get_pte_array_mut() };
-    for i in 0..512usize {
+    for i in 0..256usize {
         let pa = 0x40000000usize + i * 0x200000; // 2 MiB stride
         l2_mid[i] = PageTableEntry {
             bits: (pa & 0x0000_FFFF_FFE0_0000) // output address [47:21]
@@ -419,9 +429,10 @@ pub fn create_kernel_mapped_page_table() -> Result<PageTable, MapError> {
     };
     let our_l2_lo = unsafe { l2_lo_ppn.get_pte_array_mut() };
 
-    // Copy the exact PTE values from the kernel table
-    our_l2_lo[0x48] = PageTableEntry { bits: kernel_l2_lo[0x48] as usize };
-    our_l2_lo[0x50] = PageTableEntry { bits: kernel_l2_lo[0x50] as usize };
+    // Copy the GIC, UART and VirtIO device blocks with their memory attributes.
+    for index in [0x40, 0x48, 0x50] {
+        our_l2_lo[index] = PageTableEntry { bits: kernel_l2_lo[index] as usize };
+    }
 
     Ok(pt)
 }
@@ -435,8 +446,7 @@ pub fn create_kernel_mapped_page_table() -> Result<PageTable, MapError> {
     for i in 0..256usize {
         let pa = 0x8000_0000usize + i * 0x20_0000;
         let pte = pt
-            .get_entry_at_level_mut(VirtPageNum::from(pa >> 12), 1)
-            .ok_or(MapError::OutOfMemory)?;
+            .get_entry_at_level_mut(VirtPageNum::from(pa >> 12), 1)?;
         *pte = PageTableEntry::new(PhysPageNum::from(pa >> 12), ram_flags);
     }
 
@@ -444,8 +454,7 @@ pub fn create_kernel_mapped_page_table() -> Result<PageTable, MapError> {
     let mmio_flags = PTEFlags { bits: PTEFlags::R | PTEFlags::W };
     for pa in [0x0C00_0000usize, 0x1000_0000usize] {
         let pte = pt
-            .get_entry_at_level_mut(VirtPageNum::from(pa >> 12), 1)
-            .ok_or(MapError::OutOfMemory)?;
+            .get_entry_at_level_mut(VirtPageNum::from(pa >> 12), 1)?;
         *pte = PageTableEntry::new(PhysPageNum::from(pa >> 12), mmio_flags);
     }
 
@@ -511,19 +520,7 @@ pub fn clone_user_range(
                     for i in 0..512usize {
                         let va = (l0_idx << 39) | (l1_idx << 30) | (l2_idx << 21) | (i << 12);
                         if va < start_va || va >= end_va { continue; }
-                        let dst_pa = alloc_page().ok_or(MapError::OutOfMemory)?;
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                (src_base + i * PAGE_SIZE) as *const u8,
-                                dst_pa as *mut u8,
-                                PAGE_SIZE,
-                            );
-                        }
-                        dst.map(
-                            VirtPageNum::from(va >> 12),
-                            PhysPageNum::from(dst_pa >> 12),
-                            flags,
-                        );
+                        clone_page(dst, VirtPageNum::from(va >> 12), src_base + i * PAGE_SIZE, flags)?;
                     }
                     continue;
                 }
@@ -537,21 +534,8 @@ pub fn clone_user_range(
                     let va = (l0_idx << 39) | (l1_idx << 30) | (l2_idx << 21) | (l3_idx << 12);
                     if va < start_va || va >= end_va { continue; }
 
-                    let src_pa = l3_bits & PA_MASK;
-                    let dst_pa = alloc_page().ok_or(MapError::OutOfMemory)?;
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            src_pa as *const u8,
-                            dst_pa as *mut u8,
-                            PAGE_SIZE,
-                        );
-                    }
                     let pte = PageTableEntry { bits: l3_bits };
-                    dst.map(
-                        VirtPageNum::from(va >> 12),
-                        PhysPageNum::from(dst_pa >> 12),
-                        pte.flags(),
-                    );
+                    clone_page(dst, VirtPageNum::from(va >> 12), l3_bits & PA_MASK, pte.flags())?;
                 }
             }
         }
@@ -578,19 +562,19 @@ pub fn clone_user_range(
                 let vpn = VirtPageNum::from((i << 18) | (j << 9) | k);
                 let va = VirtAddr::from(vpn).0;
                 if va < start_va || va >= end_va { continue; }
-                let dst_entry = dst.find_pte_create(vpn).ok_or(MapError::OutOfMemory)?;
-                let pa = alloc_page().ok_or(MapError::OutOfMemory)?;
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        PhysAddr::from(leaf.ppn()).0 as *const u8,
-                        pa as *mut u8,
-                        PAGE_SIZE,
-                    );
-                }
-                *dst_entry = PageTableEntry::new(PhysPageNum::from(pa >> 12), leaf.flags());
-
+                clone_page(dst, vpn, PhysAddr::from(leaf.ppn()).0, leaf.flags())?;
             }
         }
+    }
+    Ok(())
+}
+
+fn clone_page(dst: &mut PageTable, vpn: VirtPageNum, src_pa: usize, flags: PTEFlags) -> Result<(), MapError> {
+    let pa = alloc_page().ok_or(MapError::OutOfMemory)?;
+    unsafe { core::ptr::copy_nonoverlapping(src_pa as *const u8, pa as *mut u8, PAGE_SIZE); }
+    if let Err(err) = dst.map(vpn, PhysPageNum::from(pa >> 12), flags) {
+        free_page(pa);
+        return Err(err.into());
     }
     Ok(())
 }
@@ -723,6 +707,9 @@ pub fn map_page_in_as(
     paddr: usize,
     prot: u16,
 ) -> Result<(), MapError> {
+    if !is_user_address(vaddr) || vaddr % PAGE_SIZE != 0 {
+        return Err(MapError::InvalidArgument);
+    }
     let va = VirtAddr::from(vaddr);
     let vpn = VirtPageNum::from(va.floor());
     let ppn = PhysPageNum::from(PhysAddr::from(paddr));
@@ -736,7 +723,7 @@ pub fn map_page_in_as(
     let pte_flags = flags.to_pte_flags();
     let mut table = AS_TABLE.lock();
     let entry = table.get_mut(asid).ok_or(MapError::InvalidArgument)?;
-    entry.page_table.map(vpn, ppn, pte_flags);
+    entry.page_table.map(vpn, ppn, pte_flags)?;
     Ok(())
 }
 

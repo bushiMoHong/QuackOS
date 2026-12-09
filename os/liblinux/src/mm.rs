@@ -34,7 +34,9 @@ pub fn sys_mmap(task: &mut TaskStruct, addr: usize, length: usize, prot: usize,
     }
 
     let page_size = 4096;
-    let len = (length + page_size - 1) & !(page_size - 1);
+    let Some(len) = length.checked_next_multiple_of(page_size) else {
+        return -errno::EINVAL as u64;
+    };
 
     let map_addr = if flags & MAP_FIXED != 0 && addr != 0 {
         addr
@@ -44,6 +46,10 @@ pub fn sys_mmap(task: &mut TaskStruct, addr: usize, length: usize, prot: usize,
     } else {
         task.mmap_base
     };
+
+    if len == 0 || map_addr.checked_add(len).is_none() {
+        return -errno::EINVAL as u64;
+    }
 
     // Allocate and map pages
     let mut va = map_addr;
@@ -56,7 +62,7 @@ pub fn sys_mmap(task: &mut TaskStruct, addr: usize, length: usize, prot: usize,
                 unsafe { native::unmap_page(cleanup_va); }
                 cleanup_va += page_size;
             }
-            return (-errno::ENOMEM as u64);
+            return ret as u64;
         }
         va += page_size;
     }

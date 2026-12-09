@@ -24,17 +24,19 @@
 pub mod context;
 pub mod native;
 
-pub use context::{ExceptionKind, ExceptionSource, GeneralRegs, TrapFrame, UserContext};
+pub use context::{GeneralRegs, TrapFrame, UserContext};
 pub use native::thread_trampoline_addr;
 
 // Re-export arch functions that the kernel layer calls directly
 pub use crate::arch::base::trap::{
-    fiq_disable, fiq_enable, irq_disable, irq_disable_and_store, irq_enable, irq_restore,
-    wait_for_interrupt,
+    irq_disable, irq_disable_and_store, irq_enable, irq_restore, wait_for_interrupt,
 };
+#[cfg(target_arch = "aarch64")]
+pub use crate::arch::base::trap::{fiq_disable, fiq_enable, ExceptionKind, ExceptionSource};
 pub use crate::arch::base::trap::handler::{
     install_default_handler, install_trap_handler, set_trap_fns, TrapHandler,
 };
+#[cfg(target_arch = "aarch64")]
 pub use crate::arch::base::trap::syndrome::{Fault, Syndrome};
 
 // ---------------------------------------------------------------------------
@@ -100,7 +102,8 @@ impl TrapCause {
 
     /// Decode a `TrapCause` from an AArch64 ESR_EL1 register value.
     ///
-    /// Call this from the architecture-specific trap handler entry point.
+    /// Call this from the AArch64 trap entry point.
+    #[cfg(target_arch = "aarch64")]
     pub fn from_aarch64_esr(esr: u64) -> Self {
         let ec = ((esr >> 26) & 0x3F) as usize;
         match ec {
@@ -123,6 +126,23 @@ impl TrapCause {
             0b110000 | 0b110001 => TrapCause::Breakpoint, // BRK from AArch64
             0b111000 => TrapCause::IllegalInstruction,  // Trapped MSR/MRS
             _ => TrapCause::Other(ec),
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    fn from_riscv_cause(cause: usize) -> Self {
+        use crate::arch::base::trap::consts::*;
+        match cause {
+            USER_ECALL => Self::Syscall,
+            ILLEGAL_INSTRUCTION => Self::IllegalInstruction,
+            BREAKPOINT => Self::Breakpoint,
+            INSTRUCTION_MISALIGNED | LOAD_MISALIGNED | STORE_MISALIGNED => Self::AlignmentFault,
+            INSTRUCTION_PAGE_FAULT => Self::PageFaultExec,
+            LOAD_PAGE_FAULT => Self::PageFaultLoad,
+            STORE_PAGE_FAULT => Self::PageFaultStore,
+            SUPERVISOR_TIMER_IRQ => Self::TimerIrq,
+            SUPERVISOR_EXTERNAL_IRQ => Self::ExternalIrq,
+            _ => Self::Other(cause),
         }
     }
 }
@@ -356,173 +376,166 @@ fn native_syscall_name(nr: usize) -> &'static str {
     }
 }
 
-impl TrapHandler for CommonTrapHandler {
-    fn handle_user_sync(tf: &mut TrapFrame) {
-        let esr = tf.esr();
-        let ec = ((esr >> 26) & 0x3F) as usize;
-        match ec {
-            // ── SVC from AArch64 (0b010101) ──
-            // The 16-bit immediate value in ISS[15:0] distinguishes:
-            //   SVC #0 → Linux syscall → exception reflection to liblinux
-            //   SVC #1 → QuackOS native syscall → kernel dispatch
-            0b010101 => {
-                let svc_imm = (esr & 0xFFFF) as u32;
-                match svc_imm {
-                    0 => {
-                        // Linux syscall (SVC #0) → exception reflection
-                        reflect_linux_syscall(tf);
-                        // tf redirected to liblinux handler; trap_return will eret there.
-                    }
-                    1 => {
-                        // QuackOS native syscall (SVC #1) → kernel dispatch
-                        // ELR already points past the SVC (AArch64 SVC saves PC+4).
-                        // Do NOT add 4 here — that would skip the next instruction.
-                        let nr = tf.general.x8 as u64;
-                        #[cfg(target_arch = "riscv64")]
-                        let nr = nr & !(1 << 63);
-                        native::native_syscall_dispatch(nr, tf);
-                    }
-                    _ => {
-                        uart_puts("[SYS] unknown SVC immediate=");
-                        uart_put_hex(svc_imm as u64);
-                        uart_puts("\n");
-                        loop {
-                            unsafe { core::arch::asm!("wfi"); }
+#[cfg(target_arch = "aarch64")]
+fn decode_trap(tf: &TrapFrame) -> (TrapCause, u64) {
+    let esr = tf.esr();
+    (TrapCause::from_aarch64_esr(esr), esr)
+}
+
+#[cfg(target_arch = "riscv64")]
+fn decode_trap(tf: &TrapFrame) -> (TrapCause, u64) {
+    (TrapCause::from_riscv_cause(tf.cause), tf.cause as u64)
+}
+
+fn log_trap_cause(raw_cause: u64) {
+    #[cfg(target_arch = "aarch64")]
+    uart_puts(" ESR=");
+    #[cfg(target_arch = "riscv64")]
+    uart_puts(" scause=");
+    uart_put_hex(raw_cause);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn handle_syscall(tf: &mut TrapFrame, esr: u64) {
+    match esr & 0xffff {
+        0 => reflect_linux_syscall(tf),
+        1 => native::native_syscall_dispatch(tf.general.x8 as u64, tf),
+        imm => {
+            uart_puts("[SYS] unknown SVC immediate=");
+            uart_put_hex(imm);
+            uart_puts("\n");
+            loop { unsafe { core::arch::asm!("wfi"); } }
+        }
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+fn handle_syscall(tf: &mut TrapFrame, _cause: u64) {
+    const NATIVE_SYSCALL: usize = 1 << 63;
+    // Hardware saves the address of ecall. Both dispatch paths resume after it.
+    tf.elr += 4;
+    let nr = tf.general.x8;
+    if nr & NATIVE_SYSCALL != 0 {
+        native::native_syscall_dispatch((nr & !NATIVE_SYSCALL) as u64, tf);
+    } else {
+        reflect_linux_syscall(tf);
+    }
+}
+
+impl CommonTrapHandler {
+    fn user_sync(tf: &mut TrapFrame) {
+        let (cause, raw_cause) = decode_trap(tf);
+        match cause {
+            TrapCause::Syscall => handle_syscall(tf, raw_cause),
+            TrapCause::PageFaultLoad | TrapCause::PageFaultStore | TrapCause::PageFaultExec => {
+                let fault_addr = tf.fault_addr();
+                let rw = match cause {
+                    TrapCause::PageFaultLoad => "READ",
+                    TrapCause::PageFaultStore => "WRITE",
+                    _ => "EXEC",
+                };
+                uart_puts("[PF] ");
+                uart_puts(rw);
+                uart_puts(" at ");
+                uart_put_hex(fault_addr as u64);
+                uart_puts(" ELR=");
+                uart_put_hex(tf.elr as u64);
+                log_trap_cause(raw_cause);
+                uart_puts("\n");
+                // Print which thread is current — critical for debugging
+                let current_tid = crate::kernel::sche::current_thread();
+                uart_puts("[PF] current_tid=");
+                uart_put_hex(current_tid.0 as u64);
+                uart_puts("\n");
+                // Dump regs most likely to be address/base registers
+                uart_puts("[PF] x0="); uart_put_hex(tf.general.x0 as u64);
+                uart_puts(" x1=");     uart_put_hex(tf.general.x1 as u64);
+                uart_puts(" x2=");     uart_put_hex(tf.general.x2 as u64);
+                uart_puts(" x8=");     uart_put_hex(tf.general.x8 as u64);
+                uart_puts(" x21=");    uart_put_hex(tf.general.x21 as u64);
+                uart_puts(" x25=");    uart_put_hex(tf.general.x25 as u64);
+                uart_puts(" x27=");    uart_put_hex(tf.general.x27 as u64);
+                uart_puts(" x30=");    uart_put_hex(tf.general.x30 as u64);
+                uart_puts(" SP=");     uart_put_hex(tf.sp as u64);
+                uart_puts(" TPIDR=");  uart_put_hex(tf.tpidr as u64);
+                uart_puts("\n");
+                // Dump the page-table walk for the faulting VA
+                {
+                    use crate::arch::base::mm::page_table::PageTable;
+                    use crate::arch::base::mm::VirtPageNum;
+                    let ttbr0 = crate::kernel::sche::with_thread(
+                        crate::kernel::sche::current_thread(), |t| t.ttbr0
+                    ).unwrap_or(0);
+                    if ttbr0 != 0 {
+                        let pt = PageTable::from_token(ttbr0);
+                        let vpn = VirtPageNum::from(fault_addr >> 12);
+                        let idxs = vpn.indexes();
+                        let mut ppn = pt.root_ppn;
+                        let level_names = ["L0", "L1", "L2", "L3"];
+                        for (i, &idx) in idxs.iter().enumerate() {
+                            let table = unsafe { ppn.get_pte_array() };
+                            let entry = table[idx];
+                            let raw = entry.bits;
+                            uart_puts("[PF PT] ");
+                            uart_puts(level_names[i]);
+                            uart_puts("[");
+                            uart_put_hex(idx as u64);
+                            uart_puts("]=");
+                            uart_put_hex(raw as u64);
+                            if !entry.is_valid() {
+                                uart_puts(" INVALID\n");
+                                break;
+                            }
+                            if entry.is_table() {
+                                uart_puts(" TABLE\n");
+                            } else if entry.is_block_or_page() {
+                                let ap = (raw >> 6) & 0b11;
+                                uart_puts(" LEAF ap=");
+                                uart_put_hex(ap as u64);
+                                uart_puts("\n");
+                                break;
+                            }
+                            if i == 3 { break; }
+                            ppn = entry.ppn();
                         }
                     }
                 }
+                loop {
+                    unsafe { core::arch::asm!("wfi"); }
+                }
             }
-
-            // ── all other exception classes ──
+            TrapCause::UndefinedInstruction | TrapCause::IllegalInstruction => {
+                uart_puts("[UDEF] undefined instruction at ELR=");
+                uart_put_hex(tf.elr as u64);
+                log_trap_cause(raw_cause);
+                uart_puts("\n");
+                loop {
+                    unsafe { core::arch::asm!("wfi"); }
+                }
+            }
+            TrapCause::Breakpoint => {
+                uart_puts("[BRK] breakpoint at ELR=");
+                uart_put_hex(tf.elr as u64);
+                uart_puts("\n");
+                tf.elr += 4; // skip past BRK #imm
+            }
             _ => {
-                let cause = TrapCause::from_aarch64_esr(esr);
-                match cause {
-                    TrapCause::Syscall => {
-                        // SVC cases handled above — this is unreachable but
-                        // kept as a safety net.
-                        uart_puts("[SYS] unhandled syscall path\n");
-                        loop {
-                            unsafe { core::arch::asm!("wfi"); }
-                        }
-                    }
-                    TrapCause::PageFaultLoad | TrapCause::PageFaultStore | TrapCause::PageFaultExec => {
-                        let fault_addr = tf.fault_addr();
-                        let rw = match cause {
-                            TrapCause::PageFaultLoad => "READ",
-                            TrapCause::PageFaultStore => "WRITE",
-                            _ => "EXEC",
-                        };
-                        uart_puts("[PF] ");
-                        uart_puts(rw);
-                        uart_puts(" at ");
-                        uart_put_hex(fault_addr as u64);
-                        uart_puts(" ELR=");
-                        uart_put_hex(tf.elr as u64);
-                        uart_puts(" ESR=");
-                        uart_put_hex(esr);
-                        uart_puts("\n");
-                        // Print which thread is current — critical for debugging
-                        let current_tid = crate::kernel::sche::current_thread();
-                        uart_puts("[PF] current_tid=");
-                        uart_put_hex(current_tid.0 as u64);
-                        uart_puts("\n");
-                        // Dump regs most likely to be address/base registers
-                        uart_puts("[PF] x0="); uart_put_hex(tf.general.x0 as u64);
-                        uart_puts(" x1=");     uart_put_hex(tf.general.x1 as u64);
-                        uart_puts(" x2=");     uart_put_hex(tf.general.x2 as u64);
-                        uart_puts(" x8=");     uart_put_hex(tf.general.x8 as u64);
-                        uart_puts(" x21=");    uart_put_hex(tf.general.x21 as u64);
-                        uart_puts(" x25=");    uart_put_hex(tf.general.x25 as u64);
-                        uart_puts(" x27=");    uart_put_hex(tf.general.x27 as u64);
-                        uart_puts(" x30=");    uart_put_hex(tf.general.x30 as u64);
-                        uart_puts(" SP=");     uart_put_hex(tf.sp as u64);
-                        uart_puts(" TPIDR=");  uart_put_hex(tf.tpidr as u64);
-                        uart_puts("\n");
-                        // Dump the page-table walk for the faulting VA
-                        {
-                            use crate::arch::base::mm::page_table::PageTable;
-                            use crate::arch::base::mm::VirtPageNum;
-                            let ttbr0 = crate::kernel::sche::with_thread(
-                                crate::kernel::sche::current_thread(), |t| t.ttbr0
-                            ).unwrap_or(0);
-                            if ttbr0 != 0 {
-                                let pt = PageTable::from_token(ttbr0);
-                                let vpn = VirtPageNum::from(fault_addr >> 12);
-                                let idxs = vpn.indexes();
-                                let mut ppn = pt.root_ppn;
-                                let level_names = ["L0", "L1", "L2", "L3"];
-                                for (i, &idx) in idxs.iter().enumerate() {
-                                    let table = unsafe { ppn.get_pte_array() };
-                                    let entry = table[idx];
-                                    let raw = entry.bits;
-                                    uart_puts("[PF PT] ");
-                                    uart_puts(level_names[i]);
-                                    uart_puts("[");
-                                    uart_put_hex(idx as u64);
-                                    uart_puts("]=");
-                                    uart_put_hex(raw as u64);
-                                    if !entry.is_valid() {
-                                        uart_puts(" INVALID\n");
-                                        break;
-                                    }
-                                    if entry.is_table() {
-                                        uart_puts(" TABLE\n");
-                                    } else if entry.is_block_or_page() {
-                                        let ap = (raw >> 6) & 0b11;
-                                        uart_puts(" LEAF ap=");
-                                        uart_put_hex(ap as u64);
-                                        uart_puts("\n");
-                                        break;
-                                    }
-                                    if i == 3 { break; }
-                                    ppn = entry.ppn();
-                                }
-                            }
-                        }
-                        loop {
-                            unsafe { core::arch::asm!("wfi"); }
-                        }
-                    }
-                    TrapCause::UndefinedInstruction => {
-                        uart_puts("[UDEF] undefined instruction at ELR=");
-                        uart_put_hex(tf.elr as u64);
-                        uart_puts(" ESR=");
-                        uart_put_hex(esr);
-                        uart_puts("\n");
-                        loop {
-                            unsafe { core::arch::asm!("wfi"); }
-                        }
-                    }
-                    TrapCause::Breakpoint => {
-                        uart_puts("[BRK] breakpoint at ELR=");
-                        uart_put_hex(tf.elr as u64);
-                        uart_puts("\n");
-                        tf.elr += 4; // skip past BRK #imm
-                    }
-                    _ => {
-                        uart_puts("[KILL] unhandled user exception, ESR=");
-                        uart_put_hex(esr);
-                        uart_puts(" ELR=");
-                        uart_put_hex(tf.elr as u64);
-                        uart_puts(" FAR=");
-                        uart_put_hex(tf.fault_addr() as u64);
-                        uart_puts("\n");
-                        loop {
-                            unsafe { core::arch::asm!("wfi"); }
-                        }
-                    }
+                uart_puts("[KILL] unhandled user exception");
+                log_trap_cause(raw_cause);
+                uart_puts(" ELR=");
+                uart_put_hex(tf.elr as u64);
+                uart_puts(" FAR=");
+                uart_put_hex(tf.fault_addr() as u64);
+                uart_puts("\n");
+                loop {
+                    unsafe { core::arch::asm!("wfi"); }
                 }
             }
         }
     }
 
-    fn handle_user_irq(_tf: &mut TrapFrame) {
-        crate::kernel::irq::dispatch_irq();
-    }
-
-    fn handle_kernel_sync(tf: &mut TrapFrame) {
-        let esr = tf.esr();
-        let cause = TrapCause::from_aarch64_esr(esr);
+    fn kernel_sync(tf: &TrapFrame) {
+        let (cause, _) = decode_trap(tf);
 
         match cause {
             TrapCause::PageFaultLoad | TrapCause::PageFaultStore => {
@@ -543,11 +556,23 @@ impl TrapHandler for CommonTrapHandler {
         }
     }
 
-    fn handle_kernel_irq(tf: &mut TrapFrame) {
-        // TODO
-        // 与 user_irq 类似，处理内核态被中断打断的情况
-        // 主要是时钟中断和设备中断
+}
+
+#[cfg(target_arch = "aarch64")]
+impl TrapHandler for CommonTrapHandler {
+    fn handle_user_sync(tf: &mut TrapFrame) {
+        Self::user_sync(tf);
     }
+
+    fn handle_user_irq(_tf: &mut TrapFrame) {
+        crate::kernel::irq::dispatch_irq();
+    }
+
+    fn handle_kernel_sync(tf: &mut TrapFrame) {
+        Self::kernel_sync(tf);
+    }
+
+    fn handle_kernel_irq(_tf: &mut TrapFrame) {}
 
     fn handle_fiq(_tf: &mut TrapFrame) {
         panic!("FIQ not supported yet");
@@ -556,6 +581,25 @@ impl TrapHandler for CommonTrapHandler {
     fn handle_serror(_tf: &mut TrapFrame) {
         panic!("System Error (SError) detected!");
     }
+}
+
+#[cfg(target_arch = "riscv64")]
+impl TrapHandler for CommonTrapHandler {
+    fn handle_user_sync(frame: &mut UserContext) {
+        let mut tf = TrapFrame::from_native(frame);
+        Self::user_sync(&mut tf);
+        tf.write_back(frame);
+    }
+
+    fn handle_user_irq(_frame: &mut UserContext) {
+        crate::kernel::irq::dispatch_irq();
+    }
+
+    fn handle_kernel_sync(frame: &mut UserContext) {
+        Self::kernel_sync(&TrapFrame::from_native(frame));
+    }
+
+    fn handle_kernel_irq(_frame: &mut UserContext) {}
 }
 
 // ---------------------------------------------------------------------------

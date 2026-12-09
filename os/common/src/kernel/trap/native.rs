@@ -44,7 +44,8 @@
 //! | 30 | sys_monotonic_time_ns      | –             | –          | –         | –         |
 //! | 31 | sys_console_read_ready     | –             | –          | –         | –         |
 
-use super::{LinuxContext, TrapFrame};
+use super::context::{into_user_context, new_user_context, user_context_address};
+use super::{LinuxContext, TrapFrame, UserContext};
 
 // ---------------------------------------------------------------------------
 // liblinux VA range — stored during init, used by sys_exec
@@ -190,6 +191,10 @@ fn current_page_table() -> crate::arch::base::mm::page_table::PageTable {
     }
 }
 
+fn is_user_page(vaddr: usize) -> bool {
+    crate::kernel::bmm::is_user_address(vaddr) && vaddr % crate::arch::base::config::PAGE_SIZE == 0
+}
+
 // 1. sys_map_page — map a physical page at vaddr in current AS
 // ---------------------------------------------------------------------------
 // COMPROMISE: bypassing Capability check for frame allocation.
@@ -202,15 +207,7 @@ fn sys_map_page(tf: &mut TrapFrame) {
     let vaddr = tf.general.x0;
     let prot = tf.general.x1;
 
-    // Align vaddr to page boundary
-    if vaddr & 0xFFF != 0 {
-        tf.general.x0 = (-EINVAL) as usize;
-        return;
-    }
-
-    // Check vaddr is in user space (top bit clear, below kernel base)
-    // For 48-bit VA, user space is 0x0000_0000_0000_0000 – 0x0000_7FFF_FFFF_FFFF
-    if vaddr >= 0x0000_8000_0000_0000 {
+    if !is_user_page(vaddr) {
         tf.general.x0 = (-EINVAL) as usize;
         return;
     }
@@ -231,7 +228,7 @@ fn sys_map_page(tf: &mut TrapFrame) {
 
     // If the page is already mapped (e.g. TLS area pre-mapped by elf_loader),
     // just update permissions — don't leak the existing physical frame.
-    if pt.find_pte(vpn).map_or(false, |pte| pte.is_valid()) {
+    if pt.find_pte(vpn).is_some_and(|pte| pte.is_valid()) {
         pt.remap(vpn, flags);
         tf.general.x0 = 0;
         return;
@@ -253,9 +250,18 @@ fn sys_map_page(tf: &mut TrapFrame) {
     use crate::arch::base::mm::PhysPageNum;
     let ppn = PhysPageNum::from(pa >> 12);
 
-    pt.map(vpn, ppn, flags);
-
-    tf.general.x0 = 0; // success
+    tf.general.x0 = match pt.map(vpn, ppn, flags) {
+        Ok(()) => 0,
+        Err(err) => {
+            use crate::arch::base::mm::page_table::PageTableError;
+            crate::arch::base::mm::free_page(pa);
+            match err {
+                PageTableError::OutOfMemory => (-ENOMEM) as usize,
+                PageTableError::MappingConflict => (-EACCES) as usize,
+                PageTableError::InvalidLevel => (-EINVAL) as usize,
+            }
+        }
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +270,7 @@ fn sys_map_page(tf: &mut TrapFrame) {
 fn sys_unmap_page(tf: &mut TrapFrame) {
     let vaddr = tf.general.x0;
 
-    if vaddr & 0xFFF != 0 || vaddr >= 0x0000_8000_0000_0000 {
+    if !is_user_page(vaddr) {
         tf.general.x0 = (-EINVAL) as usize;
         return;
     }
@@ -273,7 +279,7 @@ fn sys_unmap_page(tf: &mut TrapFrame) {
     let vpn = crate::arch::base::mm::VirtPageNum::from(vaddr >> 12);
 
     // Find the PTE to get the physical address for freeing
-    if let Some(pte) = pt.find_pte(vpn) {
+    if let Some(pte) = pt.find_pte(vpn).filter(|pte| pte.is_valid()) {
         let pa = pte.ppn().0 << crate::arch::base::config::PAGE_SHIFT;
         pt.unmap(vpn);
         crate::arch::base::mm::free_page(pa);
@@ -487,12 +493,14 @@ extern "C" fn thread_trampoline(_next_sp: usize) -> ! {
     // We read it via inline asm to avoid any dependency on x0,
     // which can be clobbered between __switch's `mov x0, x1` and here.
     let tf_ptr = crate::arch::base::cpu::get_tf_ptr();
-    let ctx = unsafe { &mut *(tf_ptr as *mut crate::kernel::trap::UserContext) };
+    let ctx = unsafe { &mut *(tf_ptr as *mut UserContext) };
+    #[cfg(target_arch = "riscv64")]
     ctx.run();
-    // run() delegates to assembly run_user → trap_return → eret.
-    // It never returns to this call frame; when this thread traps, the
-    // exception handler runs and trap_return eret's back to user space.
-    loop { unsafe { core::arch::asm!("wfi"); } }
+    #[cfg(target_arch = "aarch64")]
+    {
+        ctx.run();
+        loop { unsafe { core::arch::asm!("wfi"); } }
+    }
 }
 
 /// Return the address of `thread_trampoline` for use by init.rs when
@@ -521,22 +529,10 @@ fn sys_create_thread(tf: &mut TrapFrame) {
     // Compute pointers within the kernel stack:
     // TaskContext (128 bytes) right below the top
     let ctx_addr = stack_top_ks - 128; // next_sp = address of TaskContext
-    // TrapFrame (288 bytes) right below the TaskContext
-    let tf_addr = ctx_addr - 288;      // address of TrapFrame
+    let tf_addr = user_context_address(ctx_addr);
 
-    // ── 1. Build TrapFrame ──
-    let trapframe = crate::kernel::trap::TrapFrame {
-        trap_num: 0,
-        elr: entry_pc,
-        spsr: 0, // EL0t
-        sp: stack_top,
-        tpidr: 0,
-        general: crate::kernel::trap::GeneralRegs {
-            x0: arg,
-            ..Default::default()
-        },
-    };
-    unsafe { write_volatile(tf_addr as *mut crate::kernel::trap::TrapFrame, trapframe); }
+    let user_context = new_user_context(entry_pc, stack_top, arg);
+    unsafe { write_volatile(tf_addr as *mut UserContext, user_context); }
 
     // ── 2. Create TCB ──
     let tid = match unsafe {
@@ -679,7 +675,7 @@ fn sys_linux_syscall_done(tf: &mut TrapFrame) {
 
     // Restore the original Linux program context (u64 → usize casts are
     // no-ops on AArch64 where both types are 64-bit).
-    tf.elr = ctx.elr as usize; // ELR already points past SVC (hardware saves PC+4)
+    tf.elr = ctx.elr as usize; // Resume after the syscall instruction.
     #[cfg(target_arch = "aarch64")]
     { tf.spsr = ctx.spsr as usize; }
     #[cfg(target_arch = "riscv64")]
@@ -723,7 +719,7 @@ fn sys_mprotect(tf: &mut TrapFrame) {
     let vaddr = tf.general.x0;
     let prot = tf.general.x1;
 
-    if vaddr & 0xFFF != 0 || vaddr >= 0x0000_8000_0000_0000 {
+    if !is_user_page(vaddr) {
         tf.general.x0 = (-EINVAL) as usize;
         return;
     }
@@ -740,7 +736,7 @@ fn sys_mprotect(tf: &mut TrapFrame) {
     let mut pt = current_page_table();
     let vpn = crate::arch::base::mm::VirtPageNum::from(vaddr >> 12);
 
-    match pt.find_pte(vpn) {
+    match pt.find_pte(vpn).filter(|pte| pte.is_valid()) {
         Some(_) => {
             pt.remap(vpn, flags);
             tf.general.x0 = 0;
@@ -772,7 +768,7 @@ fn sys_spawn(tf: &mut TrapFrame) {
         tf.general.x0 = (-EINVAL) as usize;
         return;
     }
-    if stack_top & 0xF != 0 || stack_top >= 0x0000_8000_0000_0000 {
+    if stack_top & 0xF != 0 || !crate::kernel::bmm::is_user_address(stack_top) {
         tf.general.x0 = (-EINVAL) as usize;
         return;
     }
@@ -806,8 +802,13 @@ fn sys_spawn(tf: &mut TrapFrame) {
     };
 
     // Map BootInfo page + user stack
-    elf_loader::map_bootinfo_page(&mut pt);
-    elf_loader::map_user_stack(&mut pt);
+    if elf_loader::map_bootinfo_page(&mut pt)
+        .and_then(|()| elf_loader::map_user_stack(&mut pt))
+        .is_err()
+    {
+        tf.general.x0 = (-ENOMEM) as usize;
+        return;
+    }
 
     // Register in global AS table
     let (asid, ttbr0) = match bmm::register_page_table(pt) {
@@ -964,18 +965,19 @@ fn sys_clone(tf: &mut TrapFrame) {
     // crate::print_uart(")\n");
 
     let ctx_addr = ks_top - 128;  // TaskContext
-    let tf_addr  = ctx_addr - 288; // TrapFrame below TaskContext
+    let tf_addr = user_context_address(ctx_addr);
 
     // ── 6. Build child's initial TrapFrame ──────────────────────────────
     let child_sp = if child_stack != 0 { child_stack }
                    else { parent_ctx.sp as usize };
-    // Without CLONE_SETTLS the child inherits the parent's TLS pointer.
-    // tf.tpidr holds the caller's TPIDR_EL0 (saved on trap entry), which is
-    // the Linux program's TLS — liblinux never modifies it.
-    let child_tpidr = if flags & CLONE_SETTLS != 0 { tls } else { tf.tpidr };
+    // RV64 reflection includes the interrupted Linux program's tp in x12.
+    #[cfg(target_arch = "riscv64")]
+    let parent_tls = parent_ctx.x12 as usize;
+    #[cfg(target_arch = "aarch64")]
+    let parent_tls = tf.tpidr;
+    let child_tpidr = if flags & CLONE_SETTLS != 0 { tls } else { parent_tls };
 
     let trapframe = TrapFrame {
-        trap_num: 0,
         elr:  parent_ctx.elr as usize,
         spsr: parent_ctx.spsr as usize,
         sp:   child_sp,
@@ -998,8 +1000,9 @@ fn sys_clone(tf: &mut TrapFrame) {
             x27: parent_ctx.x27 as usize, x28: parent_ctx.x28 as usize,
             x29: parent_ctx.x29 as usize, x30: parent_ctx.x30 as usize,
         },
+        ..Default::default()
     };
-    unsafe { write_volatile(tf_addr as *mut TrapFrame, trapframe); }
+    unsafe { write_volatile(tf_addr as *mut UserContext, into_user_context(trapframe)); }
 
     // ── 7. Register page table, get ASID + TTBR0 ───────────────────────
     let (child_asid, child_ttbr0) = match bmm::register_page_table(child_pt) {
@@ -1098,7 +1101,7 @@ fn sys_exec(tf: &mut TrapFrame) {
         tf.general.x0 = (-EINVAL) as usize;
         return;
     }
-    if stack_top & 0xF != 0 || stack_top >= 0x0000_8000_0000_0000 {
+    if stack_top & 0xF != 0 || !crate::kernel::bmm::is_user_address(stack_top) {
         // crate::print_uart("[exec] FAIL: invalid stack_top\n");
         tf.general.x0 = (-EINVAL) as usize;
         return;
@@ -1171,8 +1174,13 @@ fn sys_exec(tf: &mut TrapFrame) {
     }
 
     // Map BootInfo page + user stack
-    elf_loader::map_bootinfo_page(&mut pt);
-    elf_loader::map_user_stack(&mut pt);
+    if elf_loader::map_bootinfo_page(&mut pt)
+        .and_then(|()| elf_loader::map_user_stack(&mut pt))
+        .is_err()
+    {
+        tf.general.x0 = (-ENOMEM) as usize;
+        return;
+    }
 
     // Write BootInfo into the new AS at BOOTINFO_VA
     let boot_pa = match pt.translate_va_to_pa(crate::arch::base::mm::VirtAddr::from(BOOTINFO_VA)) {

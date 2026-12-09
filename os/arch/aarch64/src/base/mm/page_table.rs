@@ -481,82 +481,54 @@ impl PageTable {
 // PTE walking
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageTableError {
+    OutOfMemory,
+    MappingConflict,
+    InvalidLevel,
+}
+
 impl PageTable {
-    /// Walk the page table to find or create the leaf PTE for `vpn`.
-    ///
-    /// Intermediate table levels (L0, L1, L2) are allocated on-demand.
-    /// Returns `None` if memory allocation fails.
-    pub fn find_pte_create(&mut self, vpn: VirtPageNum) -> Option<&mut PageTableEntry> {
-        let idxs = vpn.indexes();
-        let mut ppn = self.root_ppn;
-
-        for (i, &idx) in idxs.iter().enumerate() {
-            let table = unsafe { ppn.get_pte_array_mut() };
-            let entry = &mut table[idx];
-            if i == 3 {
-                // L3 — leaf level
-                return Some(unsafe { &mut *(entry as *mut PageTableEntry) });
-            }
-            // L0-L2 — walk or allocate
-            // Must be a table descriptor (bits[1:0]==0b11).  A block descriptor
-            // (bits[1:0]==0b01) at L1 or L2 stops the hardware walk — it is NOT
-            // a pointer to a next-level table.  Replace it with a proper table.
-            if !entry.is_valid() || !entry.is_table() {
-                // Allocate a new intermediate table
-                let pa = alloc_page()?;
-                // Zero the new table
-                let va = PhysAddr::from(pa).to_kernel_virt().0;
-                unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096); }
-
-                let new_ppn = PhysPageNum::from(pa >> PAGE_SHIFT);
-                *entry = PageTableEntry::new_table(new_ppn);
-
-                self.track_frame(new_ppn);
-            }
-            let next_ppn = PhysPageNum::from((entry.bits >> PAGE_SHIFT) & ((1 << 36) - 1));
-            ppn = next_ppn;
-        }
-        None
+    /// Walk to a 4 KiB entry, allocating missing tables.
+    pub fn find_pte_create(&mut self, vpn: VirtPageNum) -> Result<&mut PageTableEntry, PageTableError> {
+        self.get_entry_at_level_mut(vpn, 3)
     }
 
-    /// Walk the page table to find or create a PTE at the given level.
-    ///
-    /// Intermediate tables are allocated on-demand (as in `find_pte_create`).
-    /// `target_level` is the desired walk depth:
-    ///   0 = L0 (root), 1 = L1, 2 = L2, 3 = L3 (leaf).
-    ///
-    /// Returns `None` if memory allocation fails.
+    /// Walk to a given level, preserving any block mapping encountered above it.
     pub fn get_entry_at_level_mut(
         &mut self,
         vpn: VirtPageNum,
         target_level: usize,
-    ) -> Option<&mut PageTableEntry> {
-        let idxs = vpn.indexes();
+    ) -> Result<&mut PageTableEntry, PageTableError> {
+        let indexes = vpn.indexes();
+        let (index, parents) = indexes
+            .get(..=target_level)
+            .and_then(<[_]>::split_last)
+            .ok_or(PageTableError::InvalidLevel)?;
+        let mut ppn = self.walk_or_create_tables(parents)?;
+        let table = unsafe { ppn.get_pte_array_mut() };
+        Ok(unsafe { &mut *(&mut table[*index] as *mut PageTableEntry) })
+    }
+
+    fn walk_or_create_tables(&mut self, indexes: &[usize]) -> Result<PhysPageNum, PageTableError> {
         let mut ppn = self.root_ppn;
-
-        for (i, &idx) in idxs.iter().enumerate() {
+        for &index in indexes {
             let table = unsafe { ppn.get_pte_array_mut() };
-            let entry = &mut table[idx];
-
-            if i == target_level {
-                return Some(unsafe { &mut *(entry as *mut PageTableEntry) });
+            let entry = &mut table[index];
+            if entry.is_table() {
+                ppn = entry.ppn();
+                continue;
             }
-
-            // Intermediate level — ensure table descriptor exists.
-            // A block descriptor is NOT a table pointer — replace it.
-            if !entry.is_valid() || !entry.is_table() {
-                let pa = alloc_page()?;
-                let va = PhysAddr::from(pa).to_kernel_virt().0;
-                unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096); }
-                let new_ppn = PhysPageNum::from(pa >> PAGE_SHIFT);
-                *entry = PageTableEntry::new_table(new_ppn);
-                self.track_frame(new_ppn);
+            if entry.is_valid() {
+                return Err(PageTableError::MappingConflict);
             }
-
-            let next_ppn = PhysPageNum::from((entry.bits >> PAGE_SHIFT) & ((1 << 36) - 1));
+            let pa = alloc_page().ok_or(PageTableError::OutOfMemory)?;
+            let next_ppn = PhysPageNum::from(pa >> PAGE_SHIFT);
+            *entry = PageTableEntry::new_table(next_ppn);
+            self.track_frame(next_ppn);
             ppn = next_ppn;
         }
-        None // walked past target_level
+        Ok(ppn)
     }
 
     /// Walk the page table to find an existing leaf PTE for `vpn`.
@@ -583,11 +555,17 @@ impl PageTable {
     }
 
     /// Map `vpn` → `ppn` with the given logical flags.
-    pub fn map(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
+    pub fn map(
+        &mut self,
+        vpn: VirtPageNum,
+        ppn: PhysPageNum,
+        flags: PTEFlags,
+    ) -> Result<(), PageTableError> {
         super::check_watch_pa(PhysAddr::from(ppn).0, "map");
-        let pte = self.find_pte_create(vpn).expect("PageTable::map: out of memory");
+        let pte = self.find_pte_create(vpn)?;
         *pte = PageTableEntry::new(ppn, flags);
         tlb_invalidate_addr(VirtAddr::from(vpn));
+        Ok(())
     }
 
     /// Remap (change permissions on) an already-mapped `vpn`.
@@ -635,44 +613,9 @@ impl PageTable {
     /// Return a mutable reference to the L3 page table that covers `vpn`,
     /// allocating intermediate levels as needed.
     pub fn find_pte_array_mut(&mut self, vpn: VirtPageNum) -> Option<&mut [PageTableEntry]> {
-        let idxs = vpn.indexes();
-        let mut ppn = self.root_ppn;
-
-        for (i, &idx) in idxs.iter().enumerate() {
-            let table = unsafe { ppn.get_pte_array_mut() };
-            let entry = &mut table[idx];
-
-            if i == 2 {
-                // Arrived at L2 — next hop is the L3 table.
-                // A 2 MiB block at L2 stops the hardware walk; replace it.
-                if !entry.is_valid() || !entry.is_table() {
-                    let pa = alloc_page()?;
-                    let va = PhysAddr::from(pa).to_kernel_virt().0;
-                    unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096); }
-                    let new_ppn = PhysPageNum::from(pa >> PAGE_SHIFT);
-                    *entry = PageTableEntry::new_table(new_ppn);
-                    self.track_frame(new_ppn);
-                }
-                let l3_ppn = PhysPageNum::from((entry.bits >> PAGE_SHIFT) & ((1 << 36) - 1));
-                return Some(unsafe {
-                    &mut *(PhysAddr::from(l3_ppn).to_kernel_virt().0 as *mut [PageTableEntry; 512])
-                });
-            }
-
-            // L0 / L1 level — ensure table descriptor (not block)
-            if !entry.is_valid() || !entry.is_table() {
-                let pa = alloc_page()?;
-                let va = PhysAddr::from(pa).to_kernel_virt().0;
-                unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096); }
-                let new_ppn = PhysPageNum::from(pa >> PAGE_SHIFT);
-                *entry = PageTableEntry::new_table(new_ppn);
-                self.track_frame(new_ppn);
-            }
-
-            let next_ppn = PhysPageNum::from((entry.bits >> PAGE_SHIFT) & ((1 << 36) - 1));
-            ppn = next_ppn;
-        }
-        None
+        let mut ppn = self.walk_or_create_tables(&vpn.indexes()[..3]).ok()?;
+        let table = unsafe { ppn.get_pte_array_mut() };
+        Some(unsafe { &mut *(table as *mut [PageTableEntry; 512]) })
     }
 
     /// Map a range of anonymous virtual pages, allocating physical pages
@@ -682,30 +625,16 @@ impl PageTable {
         start_vpn: VirtPageNum,
         end_vpn: VirtPageNum,
         flags: PTEFlags,
-    ) {
+    ) -> Result<(), PageTableError> {
         assert!(start_vpn.0 <= end_vpn.0);
-        let mut vpn = start_vpn.0;
-
-        let mut pte_arr = self.find_pte_array_mut(start_vpn)
-            .expect("PageTable::map_anony_range: out of memory");
-
-        while vpn < end_vpn.0 {
-            let cur_vpn = VirtPageNum(vpn);
-            let idxs = cur_vpn.indexes();
-
-            let pa = alloc_page().expect("PageTable::map_anony_range: out of memory");
-            let ppn = PhysPageNum::from(pa >> PAGE_SHIFT);
-
-            pte_arr[idxs[3]] = PageTableEntry::new(ppn, flags);
-            tlb_invalidate_addr(VirtAddr::from(VirtPageNum(vpn)));
-            vpn += 1;
-
-            // Crossed into a new L3 table
-            if idxs[3] >= 511 && vpn < end_vpn.0 {
-                pte_arr = self.find_pte_array_mut(VirtPageNum(vpn))
-                    .expect("PageTable::map_anony_range: out of memory");
+        for vpn in start_vpn.0..end_vpn.0 {
+            let pa = alloc_page().ok_or(PageTableError::OutOfMemory)?;
+            if let Err(err) = self.map(VirtPageNum(vpn), PhysPageNum(pa >> PAGE_SHIFT), flags) {
+                free_page(pa);
+                return Err(err);
             }
         }
+        Ok(())
     }
 
     /// Map a pre-allocated contiguous range of physical pages to `[start_vpn, end_vpn)`.
@@ -715,27 +644,12 @@ impl PageTable {
         end_vpn: VirtPageNum,
         start_ppn: PhysPageNum,
         flags: PTEFlags,
-    ) {
+    ) -> Result<(), PageTableError> {
         assert!(start_vpn.0 <= end_vpn.0);
-        let mut vpn = start_vpn.0;
-        let mut ppn = start_ppn.0;
-
-        let mut pte_arr = self.find_pte_array_mut(start_vpn)
-            .expect("PageTable::map_range_continuous: out of memory");
-
-        while vpn < end_vpn.0 {
-            let cur_vpn = VirtPageNum(vpn);
-            let idxs = cur_vpn.indexes();
-
-            pte_arr[idxs[3]] = PageTableEntry::new(PhysPageNum(ppn), flags);
-            vpn += 1;
-            ppn += 1;
-
-            if idxs[3] >= 511 && vpn < end_vpn.0 {
-                pte_arr = self.find_pte_array_mut(VirtPageNum(vpn))
-                    .expect("PageTable::map_range_continuous: out of memory");
-            }
+        for (offset, vpn) in (start_vpn.0..end_vpn.0).enumerate() {
+            self.map(VirtPageNum(vpn), PhysPageNum(start_ppn.0 + offset), flags)?;
         }
+        Ok(())
     }
 }
 

@@ -33,14 +33,14 @@ QEMU virt 上，QuackOS 能挂载 ext4，启动静态链接的 RV64 bash，并�
    - `csrw sscratch, t2` 设成垃圾；`sp` 从没切成用户栈。
    - 修：删 `ld t2,24(a0)`/`csrw sscratch,t2`，在 `a0` 被覆盖前加 `ld sp,24(a0)`。
 
-2. **ecall 后 sepc 未 +4**：aarch64 的 `svc` 硬件自动 PC+4，RISC-V 的 `ecall` 不会。修：`__trap_from_user` 里 scause==8 时 elr+4。
+2. **ecall 后 sepc 未 +4**：aarch64 的 `svc` 硬件自动 PC+4，RISC-V 的 `ecall` 不会。修：`common/src/kernel/trap` 处理用户态 `ecall` 时将返回 PC 推进 4 字节。
 
 3. **`HANDLE_KERNEL_SYNC` 一直是 None（handler 没装好）** —— 这才是最初 panic 的真正根因：
    - `arch/riscv64/src/base/trap/handler.rs` 的 `static mut HANDLE_*: Option<TrapFn>` 在 rlib 多 codegen-unit 下被复制，`set_trap_fns` 写的副本和 `trap_handler` 读的副本不是同一个。
    - 修：改成不可变 `static AtomicUsize` + `store/load` + `transmute`。
 
 4. **原生/Linux syscall 无区分**：rv 的 `ecall` 没有 svc 立即数，`esr_el1_read()` 合成的 svc_imm 恒为 0，导致所有 ecall 都被当成 Linux syscall 反射。
-   - 早期使用 `a6 == 1` 做区分，实测会误判 Linux syscall。现在由 qlibc 和 liblinux 将原生调用的 `a7` 最高位置 1，内核识别并去掉该标记。
+   - 早期使用 `a6 == 1` 做区分，实测会误判 Linux syscall。现在由 qlibc 和 liblinux 将原生调用的 `a7` 最高位置 1，`common/src/kernel/trap` 识别并去掉该标记。
 
 5. **`switch.S` 的 TaskContext 布局错位（tf_ptr=0）**：
    - `elf_loader`(common) 按 aarch64 布局假设 `0x08=x19`、`0x10=x20`，但 riscv64 的 `switch.S` 把 callee-saved 按 `s0,s1,s2,...` 顺序排，导致 `get_tf_ptr()`(读 x20) 拿到 0。
@@ -68,6 +68,18 @@ QEMU virt 上，QuackOS 能挂载 ext4，启动静态链接的 RV64 bash，并�
 - 当前 RV64 bash 的 glibc 使用 `TCGETS2` 检测终端，并用 `TCSETSW2` 切换 readline 的输入模式。liblinux 支持 44 字节的 `termios2`，同时为旧版 ioctl 保留 36 字节的 `termios` 接口。
 - readline 通过 `pselect6` 等待输入。liblinux 查询 UART 接收状态，字符由后续的 `read` 读取。RV64 静态测试验证了终端设置、等待超时和无效文件描述符返回值。
 - `stat` 返回实际 inode 和文件类型，`newfstatat(AT_FDCWD, ...)` 相对于当前目录解析路径。bash 在 `cd /bin` 后显示 `/bin $ `，回到根目录后显示 `/ $ `。
+
+## RV64 原生 trap 帧（2026-12-09）
+
+- RV64 trap 入口按原生寄存器顺序保存 GPR、`sepc`、`sstatus`、`stval` 和 `scause`。汇编偏移由 Rust 的 `TrapFrame` 字段布局生成。
+- `os/common/src/kernel/trap` 负责将 RV64 帧转换为现有 syscall 分发与 liblinux 反射接口，并根据原始 `scause` 解码异常。创建用户线程与 `clone` 时在内核栈上写入对应架构的用户上下文。
+- QEMU 已验证 RV64 GPR、TLS、浮点和向量寄存器恢复，`clone`、`wait4` 与写页错误诊断。RV64 和 AArch64 均通过 bash 启动、`ls` 和目录切换检查。
+
+## 分页检查后的修复
+
+- RV64 按 VA 刷新 TLB 使用 `sfence.vma va, x0`。原生内存 syscall 和 ELF 映射按目标架构校验用户地址。
+- 两套页表遍历遇到现有块映射都会返回冲突。ARM64 进程页表的恒等映射覆盖实际配置的 512 MiB RAM，保留其上方未占用的虚拟地址，并带上 GIC、UART 和 VirtIO 的设备描述符。
+- QEMU 上两套镜像均验证了地址上界、大页冲突、失败回滚、普通映射和重映射。通过 QEMU monitor 核对了 ARM64 进程页表的设备描述符。
 
 ## 当前边界
 

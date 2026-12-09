@@ -167,7 +167,7 @@ pub fn run_init() -> ! {
     // ------------------------------------------------------------------
     // 4. Map user stack
     // ------------------------------------------------------------------
-    map_user_stack(&mut pt);
+    map_user_stack(&mut pt).expect("Failed to map initial user stack");
     print_uart("User stack mapped at ");
     print_uart_hex(USER_STACK_TOP as u64);
     print_uart("\n");
@@ -180,7 +180,7 @@ pub fn run_init() -> ! {
     if !pt.find_pte(crate::arch::base::mm::VirtPageNum::from(BOOTINFO_VA >> 12))
         .is_some_and(|pte| pte.is_valid())
     {
-        map_bootinfo_page(&mut pt);
+        map_bootinfo_page(&mut pt).expect("Failed to map BootInfo");
     }
 
     let mut bootinfo = BootInfo {

@@ -14,14 +14,15 @@
 
 use crate::arch::base::config::PAGE_SIZE;
 use crate::arch::base::mm::page_table::PageTable;
-use crate::arch::base::mm::{alloc_page, alloc_pages_contig, PhysPageNum, VirtPageNum};
+use crate::arch::base::mm::{alloc_page, alloc_pages_contig, free_page, PhysPageNum, VirtPageNum};
 use core::ptr::write_volatile;
 use xmas_elf::program::Type;
 use xmas_elf::ElfFile;
 
-use crate::kernel::bmm::MapFlags;
+use crate::kernel::bmm::{is_user_address, MapFlags};
 use crate::kernel::sche;
-use crate::kernel::trap::{thread_trampoline_addr, GeneralRegs, TrapFrame};
+use crate::kernel::trap::context::{new_user_context, user_context_address};
+use crate::kernel::trap::thread_trampoline_addr;
 
 use crate::usr::fs::server::FsServer;
 use crate::usr::fs::types::OpenFlags;
@@ -70,20 +71,42 @@ fn page_align_up(v: usize) -> usize {
     (v + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
 
-fn map_user_page(pt: &mut PageTable, vaddr: usize, paddr: usize, mapf: MapFlags) {
-    let vpn = VirtPageNum::from(vaddr >> 12);
-    let ppn = PhysPageNum::from(paddr >> 12);
-    let ptef = mapf.to_pte_flags();
-    pt.map(vpn, ppn, ptef);
+fn map_user_page(
+    pt: &mut PageTable,
+    vaddr: usize,
+    paddr: usize,
+    flags: MapFlags,
+) -> Result<(), &'static str> {
+    let result = if is_user_address(vaddr) {
+        let vpn = VirtPageNum::from(vaddr >> 12);
+        let ppn = PhysPageNum::from(paddr >> 12);
+        pt.map(vpn, ppn, flags.to_pte_flags()).map_err(|_| "Cannot map user page")
+    } else {
+        Err("User page outside address space")
+    };
+    if result.is_err() {
+        free_page(paddr);
+    }
+    result
 }
 
-fn map_user_pages_anon(pt: &mut PageTable, vaddr_start: usize, count: usize, mapf: MapFlags) {
-    for i in 0..count {
-        let va = vaddr_start + i * PAGE_SIZE;
-        let pa = alloc_page().expect("OOM mapping user anon pages");
-        unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE); }
-        map_user_page(pt, va, pa, mapf);
+fn map_user_pages_anon(
+    pt: &mut PageTable,
+    vaddr_start: usize,
+    count: usize,
+    flags: MapFlags,
+) -> Result<(), &'static str> {
+    let end = count.checked_mul(PAGE_SIZE)
+        .and_then(|size| vaddr_start.checked_add(size))
+        .ok_or("User mapping range overflow")?;
+    if count > 0 && (!is_user_address(vaddr_start) || !is_user_address(end - 1)) {
+        return Err("User mapping outside address space");
     }
+    for va in (vaddr_start..end).step_by(PAGE_SIZE) {
+        let pa = alloc_page().ok_or("OOM mapping anonymous user page")?;
+        map_user_page(pt, va, pa, flags)?;
+    }
+    Ok(())
 }
 
 fn elf_flags_to_mapf(ph_flags: xmas_elf::program::Flags) -> MapFlags {
@@ -191,6 +214,9 @@ pub fn load_elf_bytes(pt: &mut PageTable, elf_bytes: &[u8]) -> Result<LoadedElf,
 
     let elf = ElfFile::new(elf_bytes).map_err(|_| "Invalid ELF magic")?;
     let entry = elf.header.pt2.entry_point() as usize;
+    if !is_user_address(entry) {
+        return Err("ELF entry outside user address space");
+    }
 
     // ── Phase 1: collect segment page ranges ──────────────────────────
     const MAX_SEGMENTS: usize = 8;
@@ -227,7 +253,10 @@ pub fn load_elf_bytes(pt: &mut PageTable, elf_bytes: &[u8]) -> Result<LoadedElf,
         let offset = ph.offset() as usize;
         let mapf   = elf_flags_to_mapf(ph.flags());
 
-        let seg_end = vaddr + memsz;
+        let seg_end = vaddr.checked_add(memsz).ok_or("ELF segment address overflow")?;
+        if filesz > memsz || !is_user_address(vaddr) || !is_user_address(seg_end.saturating_sub(1)) {
+            return Err("Invalid ELF segment range");
+        }
         if seg_end > data_end {
             data_end = seg_end;
         }
@@ -302,7 +331,7 @@ pub fn load_elf_bytes(pt: &mut PageTable, elf_bytes: &[u8]) -> Result<LoadedElf,
             for page_va in (last_end..start_page).step_by(PAGE_SIZE) {
                 let pa = alloc_page().ok_or("OOM filling segment gap")?;
                 unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE); }
-                map_user_page(pt, page_va, pa, anon_flags);
+                map_user_page(pt, page_va, pa, anon_flags)?;
             }
         }
 
@@ -319,7 +348,7 @@ pub fn load_elf_bytes(pt: &mut PageTable, elf_bytes: &[u8]) -> Result<LoadedElf,
             // seg_ends[i] is page_align_up(vaddr + memsz), which is safe to
             // pass as the upper bound — at most one partial page is over-zeroed.
             zero_bss(pa, page_va, vaddr + filesz, seg_ends[i]);
-            map_user_page(pt, page_va, pa, mapf);
+            map_user_page(pt, page_va, pa, mapf)?;
         }
 
         last_end = end_page;
@@ -349,9 +378,11 @@ pub fn load_elf_bytes(pt: &mut PageTable, elf_bytes: &[u8]) -> Result<LoadedElf,
         if tls_filesz == 0 || tls_memsz_pht == 0 {
             continue;
         }
-        if tls_vaddr + tls_filesz > data_end {
-            data_end = tls_vaddr + tls_filesz;
+        let tls_end = tls_vaddr.checked_add(tls_filesz).ok_or("ELF TLS address overflow")?;
+        if !is_user_address(tls_vaddr) || !is_user_address(tls_end - 1) {
+            return Err("ELF TLS outside user address space");
         }
+        data_end = data_end.max(tls_end);
         if tls_memsz_pht > tls_memsz {
             tls_memsz = tls_memsz_pht;
         }
@@ -402,11 +433,7 @@ pub fn load_elf_bytes(pt: &mut PageTable, elf_bytes: &[u8]) -> Result<LoadedElf,
         // print_uart_hex(brk_pages as u64);
         // print_uart("\n");
 
-        for page_va in (brk_start..brk_start + brk_pages * PAGE_SIZE).step_by(PAGE_SIZE) {
-            let pa = alloc_page().ok_or("OOM mapping brk area")?;
-            unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE); }
-            map_user_page(pt, page_va, pa, anon_flags);
-        }
+        map_user_pages_anon(pt, brk_start, brk_pages, anon_flags)?;
     }
 
     // Compute PHDR virtual address (first PT_LOAD vaddr + ph_offset)
@@ -428,20 +455,24 @@ pub fn load_elf_bytes(pt: &mut PageTable, elf_bytes: &[u8]) -> Result<LoadedElf,
 }
 
 /// Map a dedicated zero-filled page for BootInfo at [`BOOTINFO_VA`].
-pub fn map_bootinfo_page(pt: &mut PageTable) {
+pub fn map_bootinfo_page(pt: &mut PageTable) -> Result<(), &'static str> {
     let flags = MapFlags(MapFlags::READ | MapFlags::WRITE | MapFlags::USER);
-    map_user_pages_anon(pt, page_align_down(BOOTINFO_VA), 1, flags);
+    map_user_pages_anon(pt, page_align_down(BOOTINFO_VA), 1, flags)
 }
 
 /// Map anonymous user stack pages at the default location.
-pub fn map_user_stack(pt: &mut PageTable) {
+pub fn map_user_stack(pt: &mut PageTable) -> Result<(), &'static str> {
     let flags = MapFlags(MapFlags::READ | MapFlags::WRITE | MapFlags::USER);
-    map_user_pages_anon(pt, USER_STACK_BOTTOM, USER_STACK_PAGES, flags);
+    map_user_pages_anon(pt, USER_STACK_BOTTOM, USER_STACK_PAGES, flags)
 }
 /// Map anonymous user stack pages at a custom range.
-pub fn map_user_stack_at(pt: &mut PageTable, stack_bottom: usize, pages: usize) {
+pub fn map_user_stack_at(
+    pt: &mut PageTable,
+    stack_bottom: usize,
+    pages: usize,
+) -> Result<(), &'static str> {
     let flags = MapFlags(MapFlags::READ | MapFlags::WRITE | MapFlags::USER);
-    map_user_pages_anon(pt, stack_bottom, pages, flags);
+    map_user_pages_anon(pt, stack_bottom, pages, flags)
 }
 
 // ---------------------------------------------------------------------------
@@ -453,33 +484,22 @@ pub const KERNEL_STACK_SIZE: usize = 8 * PAGE_SIZE;
 
 /// Spawn a user-mode thread at `entry` with the given user `stack_top`.
 ///
-/// Allocates a kernel stack, builds the initial `TrapFrame` and `TaskContext`,
+/// Allocates a kernel stack, builds the initial user context and `TaskContext`,
 /// creates a kernel thread via `sche::create_thread`, and enqueues it.
 ///
 /// Returns the new `ThreadId` on success.
 pub fn spawn_user_thread(entry: usize, stack_top: usize) -> Result<sche::ThreadId, &'static str> {
-    // Allocate kernel stack (2 physically contiguous pages, zeroed)
+    // Allocate kernel stack (physically contiguous and zeroed)
     let ks_base = crate::arch::base::mm::alloc_pages_contig(8)
         .ok_or("OOM for kernel stack")?;
     let ks_top = ks_base + KERNEL_STACK_SIZE;
 
-    // Build TrapFrame (at top - 128 - 288)
     let ctx_addr = ks_top - 128; // TaskContext
-    let tf_addr = ctx_addr - 288; // TrapFrame below TaskContext
+    let tf_addr = user_context_address(ctx_addr);
     let initial_sp = stack_top - 16; // 16-byte alignment
 
-    let trapframe = TrapFrame {
-        trap_num: 0,
-        elr: entry,
-        spsr: 0, // EL0t
-        sp: initial_sp,
-        tpidr: 0,
-        general: GeneralRegs {
-            x0: 0,
-            ..Default::default()
-        },
-    };
-    unsafe { write_volatile(tf_addr as *mut TrapFrame, trapframe); }
+    let user_context = new_user_context(entry, initial_sp, 0);
+    unsafe { write_volatile(tf_addr as *mut _, user_context); }
 
     // Create kernel thread
     let tid = unsafe {
@@ -528,18 +548,11 @@ pub fn spawn_user_thread_in_as(
     let ks_top = ks_base + KERNEL_STACK_SIZE;
 
     let ctx_addr = ks_top - 128;
-    let tf_addr = ctx_addr - 288;
+    let tf_addr = user_context_address(ctx_addr);
     let initial_sp = stack_top - 16;
 
-    let trapframe = TrapFrame {
-        trap_num: 0,
-        elr: entry,
-        spsr: 0,
-        sp: initial_sp,
-        tpidr: 0,
-        general: GeneralRegs { x0: 0, ..Default::default() },
-    };
-    unsafe { write_volatile(tf_addr as *mut TrapFrame, trapframe); }
+    let user_context = new_user_context(entry, initial_sp, 0);
+    unsafe { write_volatile(tf_addr as *mut _, user_context); }
 
     let tid = unsafe {
         sche::create_thread(128, ks_base, ctx_addr, KERNEL_STACK_SIZE, ttbr0 as usize, asid)
@@ -639,7 +652,7 @@ pub fn spawn_process(
     let mut pt = PageTable::from_token(l0_pa);
 
     let loaded = load_elf_bytes(&mut pt, &elf_data)?;
-    map_user_stack(&mut pt);
+    map_user_stack(&mut pt)?;
 
     crate::arch::base::cpu::set_page_table_root(l0_pa);
 

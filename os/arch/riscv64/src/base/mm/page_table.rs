@@ -322,61 +322,54 @@ impl PageTable {
 // PTE walking
 // ---------------------------------------------------------------------------
 
-impl PageTable {
-    /// 走到 `vpn` 对应的叶子 PTE，中间层按需分配。
-    pub fn find_pte_create(&mut self, vpn: VirtPageNum) -> Option<&mut PageTableEntry> {
-        let idxs = vpn.indexes();
-        let mut ppn = self.root_ppn;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageTableError {
+    OutOfMemory,
+    MappingConflict,
+    InvalidLevel,
+}
 
-        for (i, &idx) in idxs.iter().enumerate() {
-            let table = unsafe { ppn.get_pte_array_mut() };
-            let entry = &mut table[idx];
-            if i == 2 {
-                // 叶子层（VPN[0]）
-                return Some(unsafe { &mut *(entry as *mut PageTableEntry) });
-            }
-            if !entry.is_valid() || !entry.is_table() {
-                let pa = alloc_page()?;
-                let va = PhysAddr::from(pa).to_kernel_virt().0;
-                unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096); }
-                let new_ppn = PhysPageNum::from(pa >> PAGE_SHIFT);
-                *entry = PageTableEntry::new_table(new_ppn);
-                self.track_frame(new_ppn);
-            }
-            let next_ppn = entry.ppn();
-            ppn = next_ppn;
-        }
-        None
+impl PageTable {
+    /// Walk to a 4 KiB entry, allocating missing tables.
+    pub fn find_pte_create(&mut self, vpn: VirtPageNum) -> Result<&mut PageTableEntry, PageTableError> {
+        self.get_entry_at_level_mut(vpn, 2)
     }
 
-    /// 走到指定层级（0=根, 1=中间, 2=叶子）的 PTE。
+    /// Walk to a given level, preserving any block mapping encountered above it.
     pub fn get_entry_at_level_mut(
         &mut self,
         vpn: VirtPageNum,
         target_level: usize,
-    ) -> Option<&mut PageTableEntry> {
-        let idxs = vpn.indexes();
+    ) -> Result<&mut PageTableEntry, PageTableError> {
+        let indexes = vpn.indexes();
+        let (index, parents) = indexes
+            .get(..=target_level)
+            .and_then(<[_]>::split_last)
+            .ok_or(PageTableError::InvalidLevel)?;
+        let mut ppn = self.walk_or_create_tables(parents)?;
+        let table = unsafe { ppn.get_pte_array_mut() };
+        Ok(unsafe { &mut *(&mut table[*index] as *mut PageTableEntry) })
+    }
+
+    fn walk_or_create_tables(&mut self, indexes: &[usize]) -> Result<PhysPageNum, PageTableError> {
         let mut ppn = self.root_ppn;
-
-        for (i, &idx) in idxs.iter().enumerate() {
+        for &index in indexes {
             let table = unsafe { ppn.get_pte_array_mut() };
-            let entry = &mut table[idx];
-
-            if i == target_level {
-                return Some(unsafe { &mut *(entry as *mut PageTableEntry) });
+            let entry = &mut table[index];
+            if entry.is_table() {
+                ppn = entry.ppn();
+                continue;
             }
-
-            if !entry.is_valid() || !entry.is_table() {
-                let pa = alloc_page()?;
-                let va = PhysAddr::from(pa).to_kernel_virt().0;
-                unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096); }
-                let new_ppn = PhysPageNum::from(pa >> PAGE_SHIFT);
-                *entry = PageTableEntry::new_table(new_ppn);
-                self.track_frame(new_ppn);
+            if entry.is_valid() {
+                return Err(PageTableError::MappingConflict);
             }
-            ppn = entry.ppn();
+            let pa = alloc_page().ok_or(PageTableError::OutOfMemory)?;
+            let next_ppn = PhysPageNum::from(pa >> PAGE_SHIFT);
+            *entry = PageTableEntry::new_table(next_ppn);
+            self.track_frame(next_ppn);
+            ppn = next_ppn;
         }
-        None
+        Ok(ppn)
     }
 
     /// 查找已存在的叶子 PTE，任一层级缺失则返回 `None`。
@@ -398,11 +391,17 @@ impl PageTable {
         None
     }
 
-    pub fn map(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
+    pub fn map(
+        &mut self,
+        vpn: VirtPageNum,
+        ppn: PhysPageNum,
+        flags: PTEFlags,
+    ) -> Result<(), PageTableError> {
         super::check_watch_pa(PhysAddr::from(ppn).0, "map");
-        let pte = self.find_pte_create(vpn).expect("PageTable::map: out of memory");
+        let pte = self.find_pte_create(vpn)?;
         *pte = PageTableEntry::new(ppn, flags);
         tlb_invalidate_addr(VirtAddr::from(vpn));
+        Ok(())
     }
 
     pub fn remap(&mut self, vpn: VirtPageNum, flags: PTEFlags) {
@@ -448,7 +447,7 @@ pub fn tlb_invalidate() {
 
 pub fn tlb_invalidate_addr(va: VirtAddr) {
     unsafe {
-        core::arch::asm!("sfence.vma x0, {}", in(reg) va.0);
+        core::arch::asm!("sfence.vma {}, x0", in(reg) va.0);
     }
 }
 
