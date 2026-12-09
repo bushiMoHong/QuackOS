@@ -22,6 +22,60 @@ struct TimerDeadline {
 /// Sorted by `deadline_ticks` ascending — index 0 is the earliest.
 static TIMER_QUEUE: Mutex<Vec<TimerDeadline>> = Mutex::new(Vec::new());
 
+/// A thread's wall-clock interval timer, in monotonic nanoseconds.
+#[derive(Debug, Default)]
+pub struct RealTimer {
+    pub deadline: u64,
+    pub interval: u64,
+    pub pending: bool,
+}
+
+impl RealTimer {
+    /// Standard signals coalesce. Periodic deadlines stay anchored to their
+    /// original cadence even when user space handles them late.
+    pub fn expire(&mut self, now: u64) -> bool {
+        if self.deadline == 0 || now < self.deadline {
+            return false;
+        }
+        self.pending = true;
+        self.deadline = if self.interval == 0 {
+            0
+        } else {
+            let until_next = self.interval - (now - self.deadline) % self.interval;
+            now.saturating_add(until_next)
+        };
+        true
+    }
+}
+
+/// Reprogram the shared hardware comparator for IPC and user deadlines.
+pub fn rearm() {
+    let next_ipc = TIMER_QUEUE.lock().first().map(|entry| entry.deadline_ticks);
+    let next_user = crate::kernel::sche::with_all_threads(|threads| {
+        threads.iter()
+            .filter(|t| t.atomic_state() != crate::kernel::sche::ThreadState::Dying)
+            .map(|t| t.linux_real_timer.deadline)
+            .filter(|deadline| *deadline != 0)
+            .min()
+    });
+    let freq = timer::get_cntfrq() as u64;
+    let now = timer::get_time() as u64;
+    let next_user = next_user.map(|deadline| {
+        let ticks = (u128::from(deadline) * u128::from(freq)).div_ceil(1_000_000_000);
+        let ticks = ticks.min(u128::from(u64::MAX)) as u64;
+        // A different runnable thread may own the expired timer. Give it a
+        // chance to run without continuously taking interrupts at this tick.
+        if ticks <= now { now.saturating_add(freq / 1000) } else { ticks }
+    });
+    match next_ipc.into_iter().chain(next_user).min() {
+        Some(next) => {
+            timer::set_timer_cval(next as usize);
+            timer::enable_timer();
+        }
+        None => timer::disable_timer(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -47,19 +101,12 @@ pub fn set_ipc_timeout(tid: ThreadId, timeout_ms: u32) {
         t.ipc_deadline = deadline;
     });
 
-    let mut queue = TIMER_QUEUE.lock();
-
-    // Insert sorted by deadline
-    let pos = queue
-        .iter()
-        .position(|e| e.deadline_ticks > deadline)
-        .unwrap_or(queue.len());
-    queue.insert(pos, TimerDeadline { deadline_ticks: deadline, tid });
-
-    // If this is the new earliest, reprogram hardware timer
-    if pos == 0 {
-        timer::set_timer_cval(deadline as usize);
+    {
+        let mut queue = TIMER_QUEUE.lock();
+        let pos = queue.partition_point(|entry| entry.deadline_ticks <= deadline);
+        queue.insert(pos, TimerDeadline { deadline_ticks: deadline, tid });
     }
+    rearm();
 }
 
 /// Cancel a thread's IPC timeout.
@@ -67,26 +114,18 @@ pub fn set_ipc_timeout(tid: ThreadId, timeout_ms: u32) {
 /// Removes the thread from the timer queue.  If the thread was the earliest
 /// deadline, reprogram the hardware timer for the new earliest.
 pub fn cancel_ipc_timeout(tid: ThreadId) {
-    let _ = crate::kernel::sche::with_thread_mut(tid, |t| {
-        t.ipc_deadline = 0;
-    });
-
-    let mut queue = TIMER_QUEUE.lock();
-    if let Some(pos) = queue.iter().position(|e| e.tid == tid) {
-        let was_earliest = pos == 0;
-        queue.remove(pos);
-        if was_earliest && !queue.is_empty() {
-            timer::set_timer_cval(queue[0].deadline_ticks as usize);
-        }
+    let deadline = crate::kernel::sche::with_thread_mut(tid, |t| {
+        core::mem::take(&mut t.ipc_deadline)
+    }).unwrap_or(0);
+    if deadline != 0 {
+        TIMER_QUEUE.lock().retain(|entry| entry.tid != tid);
+        rearm();
     }
 }
 
 /// Scan for expired deadlines and wake the corresponding threads.
 ///
-/// Called from `dispatch_irq()` on each timer tick (IRQ #30).
-/// After waking all expired threads, reprograms the hardware timer for the
-/// next pending deadline (if any).  The default tick (`set_next_trigger`)
-/// is only restored when the queue is empty.
+/// Called from the user-mode timer interrupt before rearming the comparator.
 pub fn check_timeouts() {
     use crate::kernel::ipc::synchronization::IpcState;
     use crate::kernel::sche::thread;

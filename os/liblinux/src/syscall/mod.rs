@@ -3,6 +3,10 @@
 use crate::errno;
 use crate::task::TaskStruct;
 
+pub(crate) fn status(result: Result<(), isize>) -> u64 {
+    result.err().map_or(0, |err| -err as u64)
+}
+
 pub fn dispatch(
     task: &mut TaskStruct,
     nr: usize,
@@ -25,7 +29,7 @@ pub fn dispatch(
         64  => crate::fs::sys_write(task, a0, a1, a2),
         66  => crate::fs::sys_writev(task, a0, a1, a2),
         67  => crate::fs::sys_pread64(task, a0, a1, a2, a3),
-        72  => crate::fs::sys_pselect6(task, a0, [a1, a2, a3], a4),
+        72  => crate::fs::sys_pselect6(task, a0, [a1, a2, a3], a4, a5),
         78  => crate::fs::sys_readlinkat(task, a0, a1, a2, a3),
         79  => crate::fs::sys_newfstatat(task, a0, a1, a2, a3),
         80  => crate::fs::sys_fstat(task, a0, a1),
@@ -33,16 +37,23 @@ pub fn dispatch(
         94  => crate::proc::sys_exit_group(task, a0),
         96  => crate::proc::sys_set_tid_address(task, a0),
         98  => crate::futex::sys_futex(a0, a1, a2, a3, a4, a5),
-        101 => crate::time::sys_nanosleep(a0, a1),
-        113 => crate::time::sys_clock_gettime(a0, a1),
+        101 => status(crate::time::nanosleep(task, a0, a1)),
+        102 => status(crate::time::getitimer(a0, a1)),
+        103 => status(crate::time::setitimer(a0, a1, a2)),
+        113 => status(crate::time::clock_gettime(a0, a1)),
+        114 => status(crate::time::clock_getres(a0, a1)),
+        115 => status(crate::time::clock_nanosleep(task, a0, a1, a2, a3)),
         124 => crate::proc::sys_sched_yield(),
-        132 => crate::signal::sys_sigaltstack(a0, a1),
-        134 => crate::signal::sys_rt_sigaction(a0, a1, a2, a3),
-        135 => crate::signal::sys_rt_sigprocmask(a0, a1, a2, a3),
-        153 => crate::time::sys_times(a0),
+        129 | 130 => status(crate::signal::signal_self(task, a0, a0, a1)),
+        131 => status(crate::signal::signal_self(task, a0, a1, a2)),
+        133 => status(crate::signal::sigsuspend(task, a0, a1)),
+        134 => status(crate::signal::sigaction(task, a0, a1, a2, a3)),
+        135 => status(crate::signal::sigprocmask(task, a0, a1, a2, a3)),
+        136 => status(crate::signal::sigpending(task, a0, a1)),
+        153 => crate::time::times(a0).unwrap_or_else(|err| -err as u64),
         160 => crate::misc::sys_uname(a0),
         167 => crate::proc::sys_prctl(task, a0, a1, a2, a3, a4),
-        169 => crate::time::sys_gettimeofday(a0, a1),
+        169 => status(crate::time::gettimeofday(a0)),
         172 => crate::proc::sys_getpid(task),
         174 => crate::proc::sys_getuid(task),
         175 => crate::proc::sys_geteuid(task),

@@ -233,6 +233,12 @@ fn console_read_canonical(task: &mut TaskStruct, buf_ptr: usize, count: usize) -
         let n = unsafe { crate::native::console_read(&mut b, 1) };
         if n < 0 { return (-errno::EIO as u64); }
         if n == 0 {
+            if task.signals.has_deliverable() {
+                if len == 0 {
+                    return -errno::EINTR as u64;
+                }
+                break;
+            }
             unsafe { crate::native::yield_cpu(); }
             continue;
         }
@@ -297,6 +303,9 @@ fn console_read_raw(task: &mut TaskStruct, buf_ptr: usize, count: usize) -> u64 
         let n = unsafe { crate::native::console_read(tmp.as_mut_ptr(), len) };
         if n < 0 { return (-errno::EIO as u64); }
         if n == 0 {
+            if task.signals.has_deliverable() {
+                return -errno::EINTR as u64;
+            }
             unsafe { crate::native::yield_cpu(); }
             continue;
         }
@@ -378,9 +387,36 @@ fn console_ioctl(task: &mut TaskStruct, request: usize, arg: usize) -> isize {
     }
 }
 
-/// pselect6 uses three optional fd sets for read, write and exceptional events.
-/// Signal masks follow the current liblinux signal stubs.
-pub fn sys_pselect6(task: &TaskStruct, nfds: usize, sets: [usize; 3], timeout: usize) -> u64 {
+/// pselect6 temporarily installs a signal mask while waiting for descriptors.
+pub fn sys_pselect6(task: &mut TaskStruct, nfds: usize, sets: [usize; 3], timeout: usize, mask_arg: usize) -> u64 {
+    let original = if mask_arg == 0 {
+        None
+    } else {
+        let [set, size] = match crate::native::read_user::<[usize; 2]>(mask_arg) {
+            Ok(pair) => pair,
+            Err(err) => return -err as u64,
+        };
+        if set == 0 {
+            None
+        } else {
+            if size != 8 {
+                return -errno::EINVAL as u64;
+            }
+            let mask = match crate::native::read_user(set) {
+                Ok(mask) => mask,
+                Err(err) => return -err as u64,
+            };
+            Some(task.signals.replace_mask(mask))
+        }
+    };
+    let result = pselect(task, nfds, sets, timeout);
+    if let Some(mask) = original {
+        task.signals.finish_wait_mask(mask, result == -errno::EINTR as u64);
+    }
+    result
+}
+
+fn pselect(task: &TaskStruct, nfds: usize, sets: [usize; 3], timeout: usize) -> u64 {
     if nfds > MAX_FDS {
         return -errno::EINVAL as u64;
     }
@@ -451,10 +487,13 @@ pub fn sys_pselect6(task: &TaskStruct, nfds: usize, sets: [usize; 3], timeout: u
         }
 
         let remaining = deadline.map(|end| end.saturating_sub(crate::native::monotonic_time_ns()));
-        if count != 0 || remaining == Some(0) {
-            for (ptr, set) in sets.into_iter().zip(ready.iter()) {
-                if ptr != 0 {
-                    unsafe { core::ptr::copy_nonoverlapping(set.as_ptr(), ptr as *mut u64, words); }
+        let interrupted = count == 0 && remaining != Some(0) && task.signals.has_deliverable();
+        if count != 0 || remaining == Some(0) || interrupted {
+            if !interrupted {
+                for (ptr, set) in sets.into_iter().zip(ready.iter()) {
+                    if ptr != 0 {
+                        unsafe { core::ptr::copy_nonoverlapping(set.as_ptr(), ptr as *mut u64, words); }
+                    }
                 }
             }
             if let Some(ns) = remaining {
@@ -464,7 +503,7 @@ pub fn sys_pselect6(task: &TaskStruct, nfds: usize, sets: [usize; 3], timeout: u
                     ts.add(1).write(ns % NS_PER_SEC);
                 }
             }
-            return count;
+            return if interrupted { -errno::EINTR as u64 } else { count };
         }
         unsafe { crate::native::yield_cpu(); }
     }

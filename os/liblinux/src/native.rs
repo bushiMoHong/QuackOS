@@ -20,7 +20,6 @@ const SYS_MPROTECT:              u64 = 12;
 const SYS_CLONE:                 u64 = 14;
 const SYS_CONSOLE_READ:          u64 = 15;
 const SYS_EXEC:                  u64 = 16;
-const SYS_WAIT4:                 u64 = 17;
 const SYS_CREATE_NOTIFICATION:   u64 = 18;
 const SYS_NOTIFY_SEND:           u64 = 19;
 const SYS_NOTIFY_WAIT:           u64 = 20;
@@ -35,6 +34,11 @@ const SYS_CSPACE_MOVE:           u64 = 28;
 const SYS_CSPACE_DELETE:         u64 = 29;
 const SYS_MONOTONIC_TIME_NS:     u64 = 30;
 const SYS_CONSOLE_READ_READY:    u64 = 31;
+const SYS_LINUX_REAL_TIMER:      u64 = 32;
+const SYS_CHECK_USER_MEMORY:     u64 = 33;
+const SYS_RESTORE_SIGNAL_STATE:  u64 = 34;
+const SYS_LINUX_CPU_TIMES:        u64 = 35;
+const SYS_POLL_CHILD:             u64 = 36;
 
 pub fn monotonic_time_ns() -> u64 {
     unsafe { svc1(SYS_MONOTONIC_TIME_NS, 0, 0, 0, 0) as u64 }
@@ -122,14 +126,51 @@ pub unsafe fn exit_thread(code: usize) -> ! {
     loop { asm!("wfi"); }
 }
 
-pub unsafe fn register_linux_handler(handler_pc: usize, save_area: usize) -> isize {
-    // do_svc 的 in 约束强制把值放进对应寄存器，保证内核看到正确的值。
-    do_svc(SYS_REGISTER_LINUX_HANDLER, handler_pc, save_area, 0, 0, 0, 0) as isize
+pub fn exit_signal(signo: usize) -> ! {
+    unsafe {
+        svc1(SYS_EXIT_THREAD, signo, 1, 0, 0);
+        loop { asm!("wfi"); }
+    }
+}
+
+pub unsafe fn register_linux_handler(handler_pc: usize, save_area: usize, stack: usize) -> isize {
+    svc1(SYS_REGISTER_LINUX_HANDLER, handler_pc, save_area, stack, 0) as isize
 }
 
 pub unsafe fn linux_syscall_done(ret_val: usize) -> ! {
     svc1(SYS_LINUX_SYSCALL_DONE, ret_val, 0, 0, 0);
     loop { asm!("wfi"); }
+}
+
+pub unsafe fn enter_signal(signo: usize, state: usize, fp: usize) -> ! {
+    svc1(SYS_LINUX_SYSCALL_DONE, signo, state, 1, fp);
+    loop { asm!("wfi"); }
+}
+
+pub fn restore_signal_state(state: usize, fp: usize) -> Result<(), isize> {
+    let result = unsafe { svc1(SYS_RESTORE_SIGNAL_STATE, state, fp, 0, 0) } as isize;
+    if result < 0 { Err(-result) } else { Ok(()) }
+}
+
+pub fn real_timer(mode: usize, value: u64, interval: u64, output: usize) -> Result<bool, isize> {
+    let result = unsafe { svc1(SYS_LINUX_REAL_TIMER, mode, value as usize, interval as usize, output) } as isize;
+    if result < 0 { Err(-result) } else { Ok(result != 0) }
+}
+
+pub fn check_memory(addr: usize, len: usize, write: bool) -> Result<(), isize> {
+    let result = unsafe { svc1(SYS_CHECK_USER_MEMORY, addr, len, usize::from(write), 0) } as isize;
+    if result < 0 { Err(-result) } else { Ok(()) }
+}
+
+pub fn read_user<T: Copy>(addr: usize) -> Result<T, isize> {
+    check_memory(addr, core::mem::size_of::<T>(), false)?;
+    Ok(unsafe { (addr as *const T).read_unaligned() })
+}
+
+pub fn write_user<T: Copy>(addr: usize, value: T) -> Result<(), isize> {
+    check_memory(addr, core::mem::size_of::<T>(), true)?;
+    unsafe { (addr as *mut T).write_unaligned(value); }
+    Ok(())
 }
 
 pub unsafe fn console_write(buf: *const u8, len: usize) -> isize {
@@ -164,28 +205,22 @@ pub unsafe fn exec(elf_ptr: usize, elf_len: usize, stack_top: usize, bootinfo_pt
     svc1_6(SYS_EXEC, elf_ptr, elf_len, stack_top, bootinfo_ptr, interp_ptr, interp_len) as isize
 }
 
-/// wait4() — wait for a child to exit.
-/// Returns (child_tid, exit_status) on success.  Caller must check
-/// child_tid for negative errno (e.g. -ECHILD).
-#[inline(always)]
-pub unsafe fn wait4() -> (isize, usize) {
-    let x0: usize;
-    let x1: usize;
+pub fn cpu_times() -> Result<[u64; 4], isize> {
+    let mut times = [0u64; 4];
+    let result = unsafe { svc1(SYS_LINUX_CPU_TIMES, times.as_mut_ptr() as usize, 0, 0, 0) } as isize;
+    if result < 0 { Err(-result) } else { Ok(times) }
+}
+
+/// Poll for a child's exit. Child TID 0 selects any child.
+pub unsafe fn poll_child(tid: usize) -> (isize, usize) {
+    let ret: usize;
+    let status: usize;
     #[cfg(target_arch = "aarch64")]
-    core::arch::asm!(
-        "svc #1",
-        in("x8") SYS_WAIT4,
-        out("x0") x0,
-        out("x1") x1,
-    );
+    asm!("svc #1", in("x8") SYS_POLL_CHILD, inlateout("x0") tid => ret, lateout("x1") status);
     #[cfg(target_arch = "riscv64")]
-    core::arch::asm!(
-        "ecall",
-        in("x17") (SYS_WAIT4 | (1u64 << 63)),
-        out("x10") x0,
-        out("x11") x1,
-    );
-    (x0 as isize, x1)
+    asm!("ecall", in("x17") (SYS_POLL_CHILD | (1u64 << 63)),
+         inlateout("x10") tid => ret, lateout("x11") status);
+    (ret as isize, status)
 }
 
 /// Create a notification object.  Returns NotificationId (>=0) on success,

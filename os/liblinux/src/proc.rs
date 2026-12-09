@@ -111,7 +111,11 @@ pub fn sys_prctl(task: &mut TaskStruct, option: usize, arg2: usize, _arg3: usize
 /// Returns: liblinux child PID in parent, 0 in child.
 pub fn sys_clone(task: &mut TaskStruct, flags: usize, child_sp: usize,
                  parent_tid: usize, child_tid: usize, tls: usize) -> u64 {
+    // The child copies liblinux's memory during clone. Pending signals
+    // belong to the parent, while masks and dispositions are inherited.
+    let pending = task.signals.take_pending();
     let ret = unsafe { native::clone(flags, child_sp, parent_tid, child_tid, tls) };
+    task.signals.restore_pending(pending);
     if ret <= 0 {
         return ret as u64; // 0 = child, negative = error
     }
@@ -145,6 +149,7 @@ fn exec_program(task: &TaskStruct, path_ptr: usize, argv_ptr: usize, envp_ptr: u
     let mut info = BootInfo::new(stack_top);
     info.exec_path[..path.len()].copy_from_slice(path.as_bytes());
     info.cwd = task.cwd;
+    task.signals.save_exec(&mut info);
     info.argc = copy_exec_strings(argv_ptr, &mut info.argv_buf)?.0 as u64;
     info.env_size = copy_exec_strings(envp_ptr, &mut info.env)?.1;
 
@@ -260,33 +265,39 @@ impl Drop for ExecImage {
     }
 }
 
-/// wait4(pid, wstatus, options, rusage) — syscall 260
-///
-/// Waits for a child process to exit.  The kernel returns -EAGAIN while
-/// children are alive but none has exited; we yield and retry to get
-/// blocking semantics, unless WNOHANG was requested.
-pub fn sys_wait4(task: &mut TaskStruct, _pid: usize, wstatus: usize, options: usize, _rusage: usize) -> u64 {
+/// wait4(pid, wstatus, options, rusage) — syscall 260.
+pub fn sys_wait4(task: &mut TaskStruct, pid: usize, wstatus: usize, options: usize, _rusage: usize) -> u64 {
+    use crate::errno;
     const WNOHANG: usize = 1;
-    const EAGAIN: isize = 11;
-
+    let target = match pid as i32 {
+        -1 | 0 => 0,
+        pid if pid > 0 => match task.child_tid(pid as u64) {
+            Some(tid) => tid as usize,
+            None => return -errno::ECHILD as u64,
+        },
+        _ => return -errno::ENOSYS as u64,
+    };
+    if wstatus != 0 && native::check_memory(wstatus, core::mem::size_of::<i32>(), true).is_err() {
+        return -errno::EFAULT as u64;
+    }
     loop {
-        let (ret, status) = unsafe { native::wait4() };
-        if ret == -EAGAIN {
+        let (ret, status) = unsafe { native::poll_child(target) };
+        if ret == -errno::EAGAIN {
             if options & WNOHANG != 0 {
-                return 0; // children exist but none exited yet
+                return 0;
+            }
+            if task.signals.has_deliverable() {
+                return -errno::EINTR as u64;
             }
             unsafe { native::yield_cpu(); }
             continue;
         }
         if ret < 0 {
-            return ret as u64; // -errno (e.g. -ECHILD), Linux ABI returns it as-is
+            return ret as u64;
         }
-        // Map kernel ThreadId → liblinux PID
-        let tid = ret as u32;
-        let pid = task.take_child_pid(tid).unwrap_or(ret as u64);
-        // Write the exit status to user-space
+        let pid = task.take_child_pid(ret as u32).unwrap_or(ret as u64);
         if wstatus != 0 {
-            unsafe { core::ptr::write_volatile(wstatus as *mut i32, status as i32); }
+            unsafe { (wstatus as *mut i32).write_unaligned(status as i32); }
         }
         return pid;
     }

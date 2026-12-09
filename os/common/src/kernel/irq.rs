@@ -97,26 +97,24 @@ pub fn ack_irq(irq_num: u32) -> Result<(), isize> {
 ///
 /// Reads GICC_IAR to identify the interrupt source, then:
 /// - Spurious (IAR=1023) → return immediately.
-/// - Timer PPI (#30) → re-arm timer, call `schedule()`.
+/// - Timer PPI (#30) → acknowledge it and return true.
 /// - Registered SPI → signal the associated notification.
 /// - Unregistered SPI → write EOI (prevent lock-up).
-pub fn dispatch_irq() {
+pub fn dispatch_irq() -> bool {
     let iar = unsafe { gic::gic_read_iar() };
 
     if gic::is_spurious(iar) {
-        return;
+        return false;
     }
 
     let irq_num = gic::iar_irq_num(iar);
 
-    // Timer PPI — handle inline (not GIC-routed; uses system registers)
+    #[cfg(target_arch = "aarch64")]
     if irq_num == 30 {
-        crate::arch::base::timer::set_next_trigger();
-        crate::kernel::timer::check_timeouts();
-        crate::kernel::sche::schedule();
-        return;
+        defer_timer();
+        unsafe { gic::gic_write_eoir(iar); }
+        return true;
     }
-
     // Look up registered handler
     let nid = {
         let table = IRQ_TABLE.lock();
@@ -136,9 +134,30 @@ pub fn dispatch_irq() {
             unsafe { gic::gic_write_eoir(iar); }
         }
     }
+    false
+}
+
+/// Move the comparator beyond the current tick without taking locks.
+/// Kernel-mode interrupts can arrive while a timer or scheduler lock is held.
+pub fn defer_timer() {
+    let ticks = crate::arch::base::timer::get_cntfrq() / 1000;
+    crate::arch::base::timer::set_timer_ticks(ticks);
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn handle_kernel_irq() {
+    let iar = unsafe { gic::gic_read_iar() };
+    if gic::is_spurious(iar) {
+        return;
+    }
+    if gic::iar_irq_num(iar) == 30 {
+        defer_timer();
+    }
+    unsafe { gic::gic_write_eoir(iar); }
 }
 
 /// Initialise the IRQ subsystem.
 pub fn init() {
-    // Table is const-initialised; nothing to do.  Hook for future setup.
+    #[cfg(target_arch = "aarch64")]
+    unsafe { gic::enable_timer_irq(); }
 }

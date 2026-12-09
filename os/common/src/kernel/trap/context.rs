@@ -5,6 +5,36 @@ pub use crate::arch::base::trap::{GeneralRegs, TrapFrame, UserContext};
 #[cfg(target_arch = "riscv64")]
 pub use riscv64::{GeneralRegs, NativeFrame as UserContext, TrapFrame};
 
+/// SIMD/FP state saved below an AArch64 user trap frame by vector.S.
+#[cfg(target_arch = "aarch64")]
+#[derive(Debug, Clone, Copy)]
+#[repr(C, align(16))]
+pub struct FpsimdContext {
+    pub magic: u32,
+    pub size: u32,
+    fpsr: u32,
+    fpcr: u32,
+    regs: [u128; 32],
+}
+
+#[cfg(target_arch = "aarch64")]
+impl FpsimdContext {
+    pub const MAGIC: u32 = 0x4650_8001;
+    pub const EMPTY: Self = Self { magic: 0, size: 0, fpsr: 0, fpcr: 0, regs: [0; 32] };
+
+    pub fn size() -> usize {
+        core::mem::size_of::<Self>()
+    }
+
+    /// Only valid for a live user-origin trap from the exception vector.
+    pub unsafe fn from_trap(frame: &TrapFrame) -> *mut Self {
+        (frame as *const TrapFrame as usize - Self::size()) as *mut Self
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+const _: () = assert!(core::mem::size_of::<FpsimdContext>() == 528);
+
 /// Address of the architecture-specific initial context below the scheduler context.
 pub fn user_context_address(task_context: usize) -> usize {
     task_context - core::mem::size_of::<UserContext>().next_multiple_of(16)

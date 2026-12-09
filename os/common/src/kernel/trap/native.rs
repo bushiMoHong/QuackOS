@@ -138,7 +138,7 @@ pub fn native_syscall_dispatch(nr: u64, tf: &mut TrapFrame) {
         14 => sys_clone(tf),
         15 => sys_console_read(tf),
         16 => sys_exec(tf),
-        17 => sys_wait4(tf),
+        17 => sys_wait4(tf, false),
         18 => sys_create_notification(tf),
         19 => sys_notify_send(tf),
         20 => sys_notify_wait(tf),
@@ -153,6 +153,13 @@ pub fn native_syscall_dispatch(nr: u64, tf: &mut TrapFrame) {
         29 => sys_cspace_delete(tf),
         30 => tf.general.x0 = crate::arch::base::timer::get_time_ns(),
         31 => tf.general.x0 = uart_read_ready() as usize,
+        32 => sys_linux_real_timer(tf),
+        33 => sys_check_user_memory(tf),
+        34 => {
+            tf.general.x0 = if signal_extensions(tf.general.x0, tf.general.x1, 2) { 0 } else { -EFAULT as usize };
+        }
+        35 => sys_linux_cpu_times(tf),
+        36 => sys_wait4(tf, true),
         _  => {
             tf.general.x0 = (-ENOSYS) as usize;
         }
@@ -610,7 +617,8 @@ fn sys_create_thread(tf: &mut TrapFrame) {
 // 7. sys_exit_thread — exit the current thread
 // ---------------------------------------------------------------------------
 fn sys_exit_thread(tf: &mut TrapFrame) {
-    let exit_code = tf.general.x0 as i32;
+    let status = tf.general.x0 as i32 & 0xff;
+    let exit_code = if tf.general.x1 == 1 { -status } else { status };
 
     let current_tid = crate::kernel::sche::current_thread();
 
@@ -624,6 +632,8 @@ fn sys_exit_thread(tf: &mut TrapFrame) {
         t.set_atomic_state(crate::kernel::sche::ThreadState::Dying);
         t.parent_tid
     }).ok().flatten();
+
+    crate::kernel::timer::rearm();
 
     // Wake parent if it's blocked on wait4
     if let Some(pid) = parent_tid {
@@ -658,11 +668,13 @@ fn sys_register_linux_handler(tf: &mut TrapFrame) {
     // liblinux passes handler_pc in x0 and save_area in x1 via inout("x0")/in("x1").
     let handler_pc = tf.general.x0;
     let save_area = tf.general.x1;
+    let stack = tf.general.x2;
 
     let tid = crate::kernel::sche::current_thread();
     let result = crate::kernel::sche::with_thread_mut(tid, |thread| {
         thread.linux_handler_pc = Some(handler_pc);
         thread.linux_save_area = Some(save_area);
+        thread.linux_handler_sp = stack;
     });
 
     match result {
@@ -680,11 +692,26 @@ fn sys_register_linux_handler(tf: &mut TrapFrame) {
 /// args: x0 = return_value (the Linux syscall result)
 fn sys_linux_syscall_done(tf: &mut TrapFrame) {
     let return_value = tf.general.x0;
+    let extension_state = tf.general.x1;
+    let signal_mode = tf.general.x2;
+    let signal_fp = tf.general.x3;
+    if signal_mode != 0 && !signal_extensions(extension_state, signal_fp, signal_mode) {
+        tf.general.x0 = 11; // SIGSEGV: invalid signal frame
+        tf.general.x1 = 1;
+        sys_exit_thread(tf);
+        return;
+    }
 
     let tid = crate::kernel::sche::current_thread();
 
     // Read save_area vaddr from per-thread TCB
-    let save_area = crate::kernel::sche::with_thread(tid, |thread| {
+    let save_area = crate::kernel::sche::with_thread_mut(tid, |thread| {
+        let now = crate::arch::base::timer::get_time_ns() as u64;
+        thread.cpu_time.pause(now, true);
+        thread.cpu_time.resume(now);
+        thread.linux_in_handler = false;
+        #[cfg(target_arch = "aarch64")]
+        unsafe { super::context::FpsimdContext::from_trap(tf).write(thread.linux_fpsimd); }
         thread.linux_save_area
     });
 
@@ -705,7 +732,7 @@ fn sys_linux_syscall_done(tf: &mut TrapFrame) {
     // no-ops on AArch64 where both types are 64-bit).
     tf.elr = ctx.elr as usize; // Resume after the syscall instruction.
     #[cfg(target_arch = "aarch64")]
-    { tf.spsr = ctx.spsr as usize; }
+    { tf.spsr = ctx.spsr as usize & 0xf000_0000; }
     #[cfg(target_arch = "riscv64")]
     {
         tf.spsr = crate::arch::base::trap::extensions::restored_user_status(ctx.spsr as usize);
@@ -905,9 +932,9 @@ fn sys_clone(tf: &mut TrapFrame) {
 
     // ── 1. Read current thread info ──────────────────────────────────────
     let tid = sche::current_thread();
-    let (asid, save_area, handler_pc) = sche::with_thread(tid, |t| {
-        (t.asid, t.linux_save_area, t.linux_handler_pc)
-    }).unwrap_or((0, None, None));
+    let (asid, save_area, handler_pc, handler_sp) = sche::with_thread(tid, |t| {
+        (t.asid, t.linux_save_area, t.linux_handler_pc, t.linux_handler_sp)
+    }).unwrap_or((0, None, None, 0));
 
     let save_area_va = match save_area {
         Some(va) => va,
@@ -1072,6 +1099,7 @@ fn sys_clone(tf: &mut TrapFrame) {
         t.parent_tid = Some(tid);
         t.linux_handler_pc = Some(handler_pc);
         t.linux_save_area  = Some(save_area_va);
+        t.linux_handler_sp = handler_sp;
         #[cfg(target_arch = "riscv64")]
         unsafe { t.user_extensions.save(); }
     });
@@ -1101,30 +1129,165 @@ fn sys_clone(tf: &mut TrapFrame) {
     tf.general.x0 = child_tid.0 as usize;
 }
 
-fn copy_exec_input(mut src: usize, mut dst: *mut u8, len: usize) -> Result<(), isize> {
+fn user_pages(
+    mut addr: usize,
+    len: usize,
+    write: bool,
+    mut visit: impl FnMut(usize, usize),
+) -> Result<(), isize> {
     use crate::arch::base::config::PAGE_SIZE;
     use crate::arch::base::mm::VirtPageNum;
     use crate::kernel::bmm::is_user_address;
 
-    let end = src.checked_add(len).ok_or(EFAULT)?;
-    if src == 0 || !is_user_address(end.saturating_sub(1)) {
+    let end = addr.checked_add(len).ok_or(EFAULT)?;
+    if addr == 0 || !is_user_address(end.saturating_sub(1)) {
         return Err(EFAULT);
     }
     let pt = current_page_table();
-    while src < end {
-        let offset = src % PAGE_SIZE;
-        let page = pt.find_pte(VirtPageNum::from(src >> 12))
-            .filter(|pte| pte.is_valid() && pte.is_user() && pte.readable())
+    while addr < end {
+        let offset = addr % PAGE_SIZE;
+        let page = pt.find_pte(VirtPageNum::from(addr >> 12))
+            .filter(|pte| pte.is_valid() && pte.is_user()
+                && if write { pte.writable() } else { pte.readable() })
             .ok_or(EFAULT)?;
         let pa = (page.ppn().0 << 12) + offset;
-        let copied = (end - src).min(PAGE_SIZE - offset);
-        unsafe {
-            core::ptr::copy_nonoverlapping(pa as *const u8, dst, copied);
-            dst = dst.add(copied);
-        }
-        src += copied;
+        let chunk = (end - addr).min(PAGE_SIZE - offset);
+        visit(pa, chunk);
+        addr += chunk;
     }
     Ok(())
+}
+
+fn copy_exec_input(src: usize, mut dst: *mut u8, len: usize) -> Result<(), isize> {
+    user_pages(src, len, false, |pa, chunk| unsafe {
+        core::ptr::copy_nonoverlapping(pa as *const u8, dst, chunk);
+        dst = dst.add(chunk);
+    })
+}
+
+fn copy_user_output(dst: usize, mut src: *const u8, len: usize) -> Result<(), isize> {
+    user_pages(dst, len, true, |pa, chunk| unsafe {
+        core::ptr::copy_nonoverlapping(src, pa as *mut u8, chunk);
+        src = src.add(chunk);
+    })
+}
+
+fn sys_check_user_memory(tf: &mut TrapFrame) {
+    let result = user_pages(tf.general.x0, tf.general.x1, tf.general.x2 != 0, |_, _| {});
+    tf.general.x0 = result.err().map_or(0, |err| -err as usize);
+}
+
+fn sys_linux_cpu_times(tf: &mut TrapFrame) {
+    use crate::kernel::sche;
+    let now = crate::arch::base::timer::get_time_ns() as u64;
+    let times = sche::with_thread(sche::current_thread(), |t| t.cpu_time.read(now, t.linux_in_handler))
+        .unwrap_or([0; 4]);
+    let result = copy_user_output(tf.general.x0, times.as_ptr().cast(), core::mem::size_of_val(&times));
+    tf.general.x0 = result.err().map_or(0, |err| -err as usize);
+}
+
+fn sys_linux_real_timer(tf: &mut TrapFrame) {
+    use crate::kernel::{sche, timer};
+    let mode = tf.general.x0;
+    let value = tf.general.x1 as u64;
+    let interval = tf.general.x2 as u64;
+    let output = tf.general.x3;
+    let now = crate::arch::base::timer::get_time_ns() as u64;
+    if mode > 3 {
+        tf.general.x0 = (-EINVAL) as usize;
+        return;
+    }
+    let deadline = if mode == 1 && value != 0 {
+        let Some(deadline) = now.checked_add(value) else {
+            tf.general.x0 = (-EINVAL) as usize;
+            return;
+        };
+        deadline
+    } else {
+        0
+    };
+    if output != 0 && user_pages(output, 16, true, |_, _| {}).is_err() {
+        tf.general.x0 = (-EFAULT) as usize;
+        return;
+    }
+    let Ok((old, rearm, pending)) = sche::with_thread_mut(sche::current_thread(), |thread| {
+        let timer = &mut thread.linux_real_timer;
+        let expired = timer.expire(now);
+        let old = [timer.deadline.saturating_sub(now), timer.interval];
+        let pending = timer.pending;
+        if mode == 1 {
+            timer.deadline = deadline;
+            timer.interval = if deadline == 0 { 0 } else { interval };
+        } else if mode == 3 {
+            timer.pending = false;
+        }
+        (old, expired || mode == 1, pending)
+    }) else {
+        tf.general.x0 = (-EINVAL) as usize;
+        return;
+    };
+    if rearm {
+        timer::rearm();
+    }
+    if output != 0 && copy_user_output(output, old.as_ptr().cast(), 16).is_err() {
+        tf.general.x0 = (-EFAULT) as usize;
+    } else {
+        tf.general.x0 = usize::from(mode >= 2 && pending);
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+fn signal_extensions(state_ptr: usize, fp_ptr: usize, mode: usize) -> bool {
+    use crate::arch::base::trap::extensions::{SignalFpState, UserExtensions};
+    let mut state = UserExtensions::ZERO;
+    let len = core::mem::size_of::<UserExtensions>();
+    let fp_len = core::mem::size_of::<SignalFpState>();
+    match mode {
+        1 => {
+            unsafe { state.save(); }
+            let fp = state.signal_fp();
+            copy_user_output(state_ptr, (&state as *const UserExtensions).cast(), len).is_ok()
+                && copy_user_output(fp_ptr, (&fp as *const SignalFpState).cast(), fp_len).is_ok()
+        }
+        2 => {
+            let mut fp = SignalFpState::default();
+            if copy_exec_input(state_ptr, (&mut state as *mut UserExtensions).cast(), len).is_err()
+                || copy_exec_input(fp_ptr, (&mut fp as *mut SignalFpState).cast(), fp_len).is_err()
+            {
+                return false;
+            }
+            state.set_signal_fp(fp);
+            unsafe { state.restore(); }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn signal_extensions(_state_ptr: usize, fp_ptr: usize, mode: usize) -> bool {
+    use super::context::FpsimdContext;
+    use crate::kernel::sche;
+
+    sche::with_thread_mut(sche::current_thread(), |thread| match mode {
+        1 => {
+            let mut fp = thread.linux_fpsimd;
+            fp.magic = FpsimdContext::MAGIC;
+            fp.size = FpsimdContext::size() as u32;
+            copy_user_output(fp_ptr, (&fp as *const FpsimdContext).cast(), FpsimdContext::size()).is_ok()
+        }
+        2 => {
+            let mut fp = FpsimdContext::EMPTY;
+            if copy_exec_input(fp_ptr, (&mut fp as *mut FpsimdContext).cast(), FpsimdContext::size()).is_err()
+                || fp.magic != FpsimdContext::MAGIC || fp.size as usize != FpsimdContext::size()
+            {
+                return false;
+            }
+            thread.linux_fpsimd = fp;
+            true
+        }
+        _ => false,
+    }).unwrap_or(false)
 }
 
 fn read_exec_image(ptr: usize, len: usize) -> Result<alloc::vec::Vec<u8>, isize> {
@@ -1264,6 +1427,8 @@ fn sys_exec(tf: &mut TrapFrame) {
         t.ttbr0 = new_ttbr0;
         t.linux_handler_pc = None;
         t.linux_save_area = None;
+        t.linux_handler_sp = 0;
+        t.linux_in_handler = false;
     });
 
     // Overwrite TrapFrame to restart into liblinux _start
@@ -1315,10 +1480,10 @@ fn sys_exec(tf: &mut TrapFrame) {
 // ---------------------------------------------------------------------------
 // 17. sys_wait4 — wait for a child thread to exit
 // ---------------------------------------------------------------------------
-// args: none (uses current thread to find children)
-// returns: x0 = child tid on success / -ECHILD if no children
-fn sys_wait4(tf: &mut TrapFrame) {
+// The polling syscall (36) optionally selects a child by native TID.
+fn sys_wait4(tf: &mut TrapFrame, poll: bool) {
     let current_tid = crate::kernel::sche::current_thread();
+    let target = if poll { tf.general.x0 } else { 0 };
 
     // Reap any dying child.  If children exist but none has exited yet,
     // block until sys_exit_thread wakes us.
@@ -1327,7 +1492,7 @@ fn sys_wait4(tf: &mut TrapFrame) {
             let mut dying = None;
             let mut any = false;
             for t in threads.iter() {
-                if t.parent_tid == Some(current_tid) {
+                if t.parent_tid == Some(current_tid) && (target == 0 || t.id.0 as usize == target) {
                     any = true;
                     if t.atomic_state() == crate::kernel::sche::ThreadState::Dying {
                         dying = Some((t.id, t.exit_code));
@@ -1343,6 +1508,10 @@ fn sys_wait4(tf: &mut TrapFrame) {
         }
 
         if has_children {
+            if poll {
+                tf.general.x0 = -11isize as usize; // EAGAIN
+                return;
+            }
             // Block until a child transitions to Dying.
             unsafe {
                 crate::kernel::ipc::synchronization::block_current(
@@ -1358,7 +1527,11 @@ fn sys_wait4(tf: &mut TrapFrame) {
     match result {
         Some((child_tid, exit_code)) => {
             // Clean up: destroy the child thread + its AS
-            let child_asid = crate::kernel::sche::with_thread(child_tid, |t| t.asid).unwrap_or(0);
+            let now = crate::arch::base::timer::get_time_ns() as u64;
+            let (child_asid, times) = crate::kernel::sche::with_thread(child_tid, |t| {
+                (t.asid, t.cpu_time.read(now, t.linux_in_handler))
+            }).unwrap_or((0, [0; 4]));
+            let _ = crate::kernel::sche::with_thread_mut(current_tid, |t| t.cpu_time.reap(times));
             if child_asid != 0 {
                 crate::kernel::bmm::unregister_address_space(
                     crate::kernel::bmm::AddressSpaceId(child_asid));
@@ -1367,7 +1540,11 @@ fn sys_wait4(tf: &mut TrapFrame) {
 
             // Return pid in x0, status in x1
             // status = (exit_code & 0xFF) << 8  (WIFEXITED + WEXITSTATUS encoding)
-            let status = ((exit_code & 0xFF) << 8) as usize;
+            let status = if exit_code < 0 {
+                (-exit_code) as usize
+            } else {
+                (exit_code << 8) as usize
+            };
             tf.general.x0 = child_tid.0 as usize;
             tf.general.x1 = status;
         }

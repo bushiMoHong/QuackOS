@@ -212,6 +212,10 @@ pub fn schedule() {
         });
     }
 
+    let now = crate::arch::base::timer::get_time_ns() as u64;
+    let _ = thread::with_thread_mut(current_tid, |t| t.cpu_time.pause(now, t.linux_in_handler));
+    let _ = thread::with_thread_mut(next_tid, |t| t.cpu_time.resume(now));
+
     // 7. Context switch — **no locks held from this point**.
     //
     // SAFETY:

@@ -17,6 +17,9 @@ pub(crate) struct BootInfo {
     pub exec_path: [u8; 256],
     pub env_size: usize,
     pub env: [u8; 1400],
+    pub signal_mask: u64,
+    pub pending_signals: u64,
+    pub ignored_signals: u64,
 }
 
 impl BootInfo {
@@ -36,6 +39,9 @@ impl BootInfo {
             exec_path: [0; 256],
             env_size: 0,
             env: [0; 1400],
+            signal_mask: 0,
+            pending_signals: 0,
+            ignored_signals: 0,
         }
     }
 }

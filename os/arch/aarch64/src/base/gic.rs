@@ -72,6 +72,11 @@ pub unsafe fn gic_enable_irq(irq: u32) {
     write_volatile(itargetsr, 0x01); // route to CPU 0
 }
 
+/// Enable the non-secure physical timer interrupt for the current CPU.
+pub unsafe fn enable_timer_irq() {
+    write_volatile(GICD_ISENABLER as *mut u32, 1 << 30);
+}
+
 /// Read the Interrupt Acknowledge Register.
 ///
 /// Returns the raw 32-bit value.  Bits [9:0] contain the interrupt ID.

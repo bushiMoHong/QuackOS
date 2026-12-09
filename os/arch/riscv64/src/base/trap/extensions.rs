@@ -21,6 +21,17 @@ pub struct UserExtensions {
     vectors: [u64; 32 * MAX_VLEN_BYTES / 8],
 }
 
+#[derive(Default)]
+#[repr(C)]
+pub struct SignalFpState {
+    regs: [u64; 32],
+    fcsr: u32,
+    reserved: u32,
+}
+
+// liblinux reserves this many bytes after the Linux ABI signal frame.
+const _: () = assert!(core::mem::size_of::<UserExtensions>() == 2344);
+
 impl UserExtensions {
     pub const ZERO: Self = Self {
         fp: [0; 32],
@@ -40,6 +51,15 @@ impl UserExtensions {
 
     pub unsafe fn restore(&self) {
         rv_restore_extensions(self, STATUS.load(Ordering::Relaxed));
+    }
+
+    pub fn signal_fp(&self) -> SignalFpState {
+        SignalFpState { regs: self.fp, fcsr: self.fcsr as u32, reserved: 0 }
+    }
+
+    pub fn set_signal_fp(&mut self, state: SignalFpState) {
+        self.fp = state.regs;
+        self.fcsr = (state.fcsr & 0xff) as usize;
     }
 }
 

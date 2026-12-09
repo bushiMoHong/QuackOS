@@ -7,8 +7,8 @@
 | 5   | `sys_ipc_call`               | ch        | send_ptr  | send_len  | recv_buf, recv_len          | 同步 IPC（send+recv）          |
 | 6   | `sys_create_thread`          | entry     | stack_top | arg       | –                           | 创建用户线程                   |
 | 7   | `sys_exit_thread`            | exit_code | –         | –         | –                           | 退出当前线程                   |
-| 8   | `sys_register_linux_handler` | handler   | save_area | –         | –                           | 注册 Linux syscall 反射入口    |
-| 9   | `sys_linux_syscall_done`     | ret_val   | –         | –         | –                           | Linux syscall 完成，恢复上下文 |
+| 8   | `sys_register_linux_handler` | handler   | save_area | stack_top         | –                           | 注册 Linux syscall 反射入口    |
+| 9   | `sys_linux_syscall_done`     | ret_val 或 signo | state | mode | fp | 完成 Linux syscall，或在 mode 为 1 时进入信号处理函数 |
 | 10  | `sys_yield`                  | –         | –         | –         | –                           | 让出 CPU                       |
 | 11  | `sys_console_write`          | buf       | len       | –         | –                           | UART 输出                      |
 | 12  | `sys_mprotect`               | vaddr     | prot      | –         | –                           | 修改页权限                     |
@@ -28,6 +28,13 @@
 | 27  | `sys_cspace_revoke`          | cptr      | –         | –         | –                           | 撤销能力                       |
 | 28  | `sys_cspace_move`            | src       | dest      | –         | –                           | 移动能力                       |
 | 29  | `sys_cspace_delete`          | cptr      | –         | –         | –                           | 删除能力                       |
+| 30  | `monotonic_time_ns` | – | – | – | – | 返回单调时钟纳秒数 |
+| 31  | `console_read_ready` | – | – | – | – | 查询控制台是否可读 |
+| 32  | `sys_linux_real_timer` | mode | value_ns | interval_ns | output | 查询或设置定时器，以及查询或取走待处理的到期信号 |
+| 33  | `sys_check_user_memory` | addr | len | write | – | 校验用户缓冲区访问权限 |
+| 34  | `restore_signal_state` | state | fp | – | – | 从用户信号帧恢复扩展寄存器 |
+| 35  | `sys_linux_cpu_times` | output | – | – | – | 读取当前任务及已回收子进程的用户态和内核态 CPU 时间 |
+| 36  | `poll_child` | tid | – | – | – | 非阻塞回收子进程，tid 为零时匹配任意子进程 |
 
 `sys_map_page` 的 `mode` 为 0 时保留已有物理页并更新权限，为 1 时仅分配新页，为 2 时替换已有用户页。
 `sys_exec` 的可选参数 `x4`、`x5` 分别传递用户态动态链接器的 ELF 缓冲地址和长度。`x4` 为 0 表示静态程序。

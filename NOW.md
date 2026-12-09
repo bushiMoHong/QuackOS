@@ -81,9 +81,15 @@ QEMU virt 上，QuackOS 能挂载 ext4，启动静态链接的 RV64 bash，并�
 - 两套页表遍历遇到现有块映射都会返回冲突。ARM64 进程页表的恒等映射覆盖实际配置的 512 MiB RAM，保留其上方未占用的虚拟地址，并带上 GIC、UART 和 VirtIO 的设备描述符。
 - QEMU 上两套镜像均验证了地址上界、大页冲突、失败回滚、普通映射和重映射。通过 QEMU monitor 核对了 ARM64 进程页表的设备描述符。
 
+## Linux 定时器与信号
+
+- RV64 外接盘中的 musl 和 glibc 版 `dhry2reg 5` 均已通过 QEMU 验证。程序注册 `SIGALRM` 并启动 `ITIMER_REAL` 后，即使持续在用户态计算，也会在定时器到期时进入信号处理函数、打印计数并退出。
+- RV64 和 AArch64 均已验证信号屏蔽与待处理状态、备用信号栈、信号返回、睡眠中断和周期定时器。已验证 `fork` 后子进程的定时器清零，以及 `exec` 后保留定时器和信号掩码。
+- 信号发送目前支持给自身发送信号。跨进程和进程组投递、子进程退出时的 `SIGCHLD` 通知，以及 `ITIMER_VIRTUAL` 和 `ITIMER_PROF` 尚未实现。
+
 ## 当前边界
 
 - RV64 和 AArch64 在 QEMU 上验证了 glibc 的 PIE、非 PIE 和 `dlopen`。RV64 也验证了外接盘中 musl 测试程序的 `snprintf` 和 `dlopen`。运行时库由来宾镜像提供。
-- 文件 `mmap` 支持预读的 `MAP_PRIVATE` 映射。musl 的多线程 TLS 测试仍会卡住，线程与信号兼容性仍待完善。
+- 文件 `mmap` 支持预读的 `MAP_PRIVATE` 映射。musl 的多线程 TLS 测试仍会卡住。
 - `CLOCK_REALTIME` 当前使用系统运行时间。`getrandom` 在请求非零字节时返回 `ENOSYS`，`AT_RANDOM` 仍使用既有的固定启动字节。
 - 内核堆仍为 8 MiB。RV64 镜像使用 strip 后的 bash，约 1.89 MB。`sudo` 保留既有的 64 KiB ELF 缓冲上限。

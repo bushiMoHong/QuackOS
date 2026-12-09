@@ -57,6 +57,11 @@ struct LinuxContext {
 static mut SAVE_AREA: LinuxContext = LinuxContext { regs: [0; 34] };
 static mut TASK: Option<TaskStruct> = None;
 
+#[repr(align(16))]
+struct HandlerStack([u8; 16 * 1024]);
+
+static mut HANDLER_STACK: HandlerStack = HandlerStack([0; 16 * 1024]);
+
 // ---------------------------------------------------------------------------
 // Syscall dispatch
 // ---------------------------------------------------------------------------
@@ -82,25 +87,27 @@ fn dispatch_linux_syscall(
 /// Linux binary.
 #[no_mangle]
 #[allow(static_mut_refs)]
-fn linux_syscall_handler() {
-    let nr = unsafe { SAVE_AREA.regs[8] }; // x8 = Linux syscall number
-    let n = nr as usize;
-
-    let args = unsafe {
-        (
-            SAVE_AREA.regs[0] as usize,
-            SAVE_AREA.regs[1] as usize,
-            SAVE_AREA.regs[2] as usize,
-            SAVE_AREA.regs[3] as usize,
-            SAVE_AREA.regs[4] as usize,
-            SAVE_AREA.regs[5] as usize,
-        )
-    };
-
+extern "C" fn linux_syscall_handler(_save_area: usize, timer_event: usize) -> ! {
+    let saved = unsafe { &mut *(&raw mut SAVE_AREA) };
     let task = unsafe { TASK.as_mut().unwrap() };
-    let ret = dispatch_linux_syscall(task, nr as usize, args.0, args.1, args.2, args.3, args.4, args.5);
-
-    unsafe { native::linux_syscall_done(ret as usize); }
+    let args: [u64; 6] = saved.regs[..6].try_into().unwrap();
+    let args = args.map(|arg| arg as usize);
+    let nr = saved.regs[8] as usize;
+    let result = if timer_event != 0 {
+        // An asynchronous upcall has no syscall return value.
+        saved.regs[0] as usize
+    } else {
+        match nr {
+            132 => syscall::status(signal::sigaltstack(task, args[0], args[1], saved.regs[33])) as usize,
+            139 => signal::sigreturn(task, saved),
+            nr => dispatch_linux_syscall(task, nr, args[0], args[1], args[2], args[3], args[4], args[5]) as usize,
+        }
+    };
+    let restartable = timer_event == 0 && result as isize == -errno::EINTR && matches!(nr, 63 | 260);
+    if let Some(entry) = signal::deliver(task, saved, result, restartable) {
+        unsafe { native::enter_signal(entry.signo, entry.extensions, entry.fp); }
+    }
+    unsafe { native::linux_syscall_done(result); }
 }
 
 /// Copy the initial strings above argc, argv, envp and the auxiliary vector.
@@ -148,7 +155,7 @@ unsafe fn build_initial_stack(sp: usize, info: &BootInfo) {
         (13, 1000),                 // AT_GID
         (14, 1000),                 // AT_EGID
         (16, 0),                    // AT_HWCAP
-        (17, 100),                  // AT_CLKTCK
+        (17, time::CLOCK_TICKS_PER_SEC), // AT_CLKTCK
         (23, 0),                    // AT_SECURE
         (25, string_sp as u64),     // AT_RANDOM
         (31, execfn as u64),        // AT_EXECFN
@@ -175,18 +182,14 @@ unsafe fn push_stack_string(sp: &mut usize, bytes: &[u8]) -> usize {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    // 1. Register as the Linux syscall handler with the microkernel.
-    let handler_pc = linux_syscall_handler as *const () as usize;
-    let save_area_ptr = (&raw const SAVE_AREA) as *const LinuxContext as usize;
-    unsafe { native::register_linux_handler(handler_pc, save_area_ptr); }
-
-    // 2. Read BootInfo (written by the kernel at a fixed address).
+    // Read BootInfo (written by the kernel at a fixed address).
     let bootinfo = unsafe { &*(BOOTINFO_ADDR as *const BootInfo) };
 
-    // 3. Initialise per-process state.
+    // Initialise per-process state.
     unsafe { TASK = Some(TaskStruct::new(bootinfo.brk as usize)); }
     // Restore CWD from BootInfo (preserved across exec)
     if let Some(ref mut task) = unsafe { TASK.as_mut() } {
+        task.signals.restore_exec(bootinfo);
         let cwd_len = bootinfo.cwd.iter().position(|&b| b == 0).unwrap_or(0);
         if cwd_len > 0 {
             task.cwd = [0u8; 256];
@@ -203,6 +206,13 @@ pub extern "C" fn _start() -> ! {
 
     // Keep the initial Linux stack below liblinux's bootstrap stack.
     unsafe { build_initial_stack(sp, bootinfo); }
+
+    // An interval timer can survive exec. Enable upcalls after the new task
+    // and its Linux stack are ready to receive a signal.
+    let handler_pc = linux_syscall_handler as *const () as usize;
+    let save_area_ptr = (&raw const SAVE_AREA) as *const LinuxContext as usize;
+    let handler_sp = unsafe { (&raw mut HANDLER_STACK.0) as usize } + core::mem::size_of::<HandlerStack>();
+    unsafe { native::register_linux_handler(handler_pc, save_area_ptr, handler_sp); }
 
     // Enter the Linux program with the register state execve() guarantees:
     // all GPRs zeroed.  glibc's _start treats x0 as rtld_fini and registers

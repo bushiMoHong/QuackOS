@@ -65,8 +65,53 @@ trap_from_user:
     mrs     x1, sp_el0
     stp     x1, x2, [sp, #24]         // 填入用户态的 sp 和 tpidr
 
-    mov     x0, sp
+    // Preserve the EL0 SIMD/FP state while Rust handles the trap. The
+    // 528-byte scratch slot below TrapFrame matches Linux's fpsimd_context.
+    sub     sp, sp, #528
+    stp     wzr, wzr, [sp]
+    mrs     x1, fpsr
+    mrs     x2, fpcr
+    stp     w1, w2, [sp, #8]
+    stp     q0, q1, [sp, #16]
+    stp     q2, q3, [sp, #48]
+    stp     q4, q5, [sp, #80]
+    stp     q6, q7, [sp, #112]
+    stp     q8, q9, [sp, #144]
+    stp     q10, q11, [sp, #176]
+    stp     q12, q13, [sp, #208]
+    stp     q14, q15, [sp, #240]
+    stp     q16, q17, [sp, #272]
+    stp     q18, q19, [sp, #304]
+    stp     q20, q21, [sp, #336]
+    stp     q22, q23, [sp, #368]
+    stp     q24, q25, [sp, #400]
+    stp     q26, q27, [sp, #432]
+    stp     q28, q29, [sp, #464]
+    stp     q30, q31, [sp, #496]
+
+    add     x0, sp, #528
     bl      trap_handler
+
+    ldp     q0, q1, [sp, #16]
+    ldp     q2, q3, [sp, #48]
+    ldp     q4, q5, [sp, #80]
+    ldp     q6, q7, [sp, #112]
+    ldp     q8, q9, [sp, #144]
+    ldp     q10, q11, [sp, #176]
+    ldp     q12, q13, [sp, #208]
+    ldp     q14, q15, [sp, #240]
+    ldp     q16, q17, [sp, #272]
+    ldp     q18, q19, [sp, #304]
+    ldp     q20, q21, [sp, #336]
+    ldp     q22, q23, [sp, #368]
+    ldp     q24, q25, [sp, #400]
+    ldp     q26, q27, [sp, #432]
+    ldp     q28, q29, [sp, #464]
+    ldp     q30, q31, [sp, #496]
+    ldp     w1, w2, [sp, #8]
+    msr     fpsr, x1
+    msr     fpcr, x2
+    add     sp, sp, #528
 
     b       trap_return
 

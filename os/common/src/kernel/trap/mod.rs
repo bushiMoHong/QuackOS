@@ -183,10 +183,14 @@ pub fn reflect_linux_syscall(tf: &mut TrapFrame) {
 
     let tid = sche::current_thread();
 
-    let (handler_pc, save_area) = sche::with_thread(tid, |thread| {
-        (thread.linux_handler_pc, thread.linux_save_area)
+    let (handler_pc, save_area, stack) = sche::with_thread_mut(tid, |thread| {
+        let now = crate::arch::base::timer::get_time_ns() as u64;
+        thread.cpu_time.pause(now, false);
+        thread.cpu_time.resume(now);
+        thread.linux_in_handler = true;
+        (thread.linux_handler_pc, thread.linux_save_area, thread.linux_handler_sp)
     })
-    .unwrap_or((None, None));
+    .unwrap_or((None, None, 0));
 
     let handler_pc = match handler_pc {
         Some(pc) => pc,
@@ -197,6 +201,19 @@ pub fn reflect_linux_syscall(tf: &mut TrapFrame) {
         Some(addr) => addr,
         None => loop { unsafe { core::arch::asm!("wfi"); } },
     };
+
+    reflect_linux_context(tf, handler_pc, save_area, stack, 0);
+}
+
+/// Enter liblinux with either a Linux syscall or an asynchronous timer event.
+fn reflect_linux_context(tf: &mut TrapFrame, handler_pc: usize, save_area: usize, stack: usize, event: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let fp = unsafe { context::FpsimdContext::from_trap(tf).read() };
+        let _ = crate::kernel::sche::with_thread_mut(crate::kernel::sche::current_thread(), |thread| {
+            thread.linux_fpsimd = fp;
+        });
+    }
 
     // Save Linux program context to per-thread save_area using scalar u64 writes.
     unsafe {
@@ -257,10 +274,40 @@ pub fn reflect_linux_syscall(tf: &mut TrapFrame) {
     // Redirect execution to liblinux handler
     tf.elr = handler_pc;
     tf.general.x0 = save_area;
+    tf.general.x1 = event;
+    if stack != 0 {
+        tf.sp = stack;
+    }
     #[cfg(target_arch = "aarch64")]
     { tf.spsr = 0; }
     #[cfg(target_arch = "riscv64")]
     { tf.spsr = crate::arch::base::trap::extensions::reflected_user_status(); }
+}
+
+fn handle_user_timer(tf: &mut TrapFrame) {
+    use crate::kernel::{sche, timer};
+
+    timer::check_timeouts();
+    let now = crate::arch::base::timer::get_time_ns() as u64;
+    let upcall = sche::with_thread_mut(sche::current_thread(), |thread| {
+        if thread.linux_in_handler {
+            return None;
+        }
+        let handler = thread.linux_handler_pc?;
+        let save_area = thread.linux_save_area?;
+        if !thread.linux_real_timer.expire(now) {
+            return None;
+        }
+        thread.cpu_time.pause(now, false);
+        thread.cpu_time.resume(now);
+        thread.linux_in_handler = true;
+        Some((handler, save_area, thread.linux_handler_sp))
+    }).ok().flatten();
+    if let Some((handler, save_area, stack)) = upcall {
+        reflect_linux_context(tf, handler, save_area, stack, 1);
+    }
+    timer::rearm();
+    sche::schedule();
 }
 
 struct CommonTrapHandler;
@@ -564,15 +611,19 @@ impl TrapHandler for CommonTrapHandler {
         Self::user_sync(tf);
     }
 
-    fn handle_user_irq(_tf: &mut TrapFrame) {
-        crate::kernel::irq::dispatch_irq();
+    fn handle_user_irq(tf: &mut TrapFrame) {
+        if crate::kernel::irq::dispatch_irq() {
+            handle_user_timer(tf);
+        }
     }
 
     fn handle_kernel_sync(tf: &mut TrapFrame) {
         Self::kernel_sync(tf);
     }
 
-    fn handle_kernel_irq(_tf: &mut TrapFrame) {}
+    fn handle_kernel_irq(_tf: &mut TrapFrame) {
+        crate::kernel::irq::handle_kernel_irq();
+    }
 
     fn handle_fiq(_tf: &mut TrapFrame) {
         panic!("FIQ not supported yet");
@@ -591,15 +642,25 @@ impl TrapHandler for CommonTrapHandler {
         tf.write_back(frame);
     }
 
-    fn handle_user_irq(_frame: &mut UserContext) {
-        crate::kernel::irq::dispatch_irq();
+    fn handle_user_irq(frame: &mut UserContext) {
+        let mut tf = TrapFrame::from_native(frame);
+        if matches!(decode_trap(&tf).0, TrapCause::TimerIrq) {
+            handle_user_timer(&mut tf);
+            tf.write_back(frame);
+        } else {
+            crate::kernel::irq::dispatch_irq();
+        }
     }
 
     fn handle_kernel_sync(frame: &mut UserContext) {
         Self::kernel_sync(&TrapFrame::from_native(frame));
     }
 
-    fn handle_kernel_irq(_frame: &mut UserContext) {}
+    fn handle_kernel_irq(frame: &mut UserContext) {
+        if matches!(decode_trap(&TrapFrame::from_native(frame)).0, TrapCause::TimerIrq) {
+            crate::kernel::irq::defer_timer();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

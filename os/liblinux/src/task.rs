@@ -57,6 +57,7 @@ pub struct TaskStruct {
     pub line_pos: usize,
     /// Current working directory (null-terminated).
     pub cwd: [u8; 256],
+    pub signals: crate::signal::SignalState,
     /// Pipe table.
     pub pipes: [Option<Pipe>; MAX_PIPES],
 }
@@ -84,6 +85,7 @@ impl TaskStruct {
             line_len: 0,
             line_pos: 0,
             cwd: [0; 256],
+            signals: crate::signal::SignalState::new(),
             pipes: [const { None }; MAX_PIPES],
         };
         t.cwd[0] = b'/';
@@ -134,6 +136,12 @@ impl TaskStruct {
             self.tid_to_pid_count += 1;
         }
         pid
+    }
+
+    pub fn child_tid(&self, pid: u64) -> Option<u32> {
+        self.tid_to_pid[..self.tid_to_pid_count].iter()
+            .find(|(_, child_pid)| *child_pid == pid)
+            .map(|(tid, _)| *tid)
     }
 
     /// Look up the PID for a child ThreadId, and remove the mapping.

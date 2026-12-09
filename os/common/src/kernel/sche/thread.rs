@@ -134,6 +134,44 @@ impl ThreadState {
 // Thread (TCB)
 // ---------------------------------------------------------------------------
 
+/// CPU time charged while the thread runs, including reflected Linux syscalls.
+#[derive(Debug, Default)]
+pub struct CpuTime {
+    since: Option<u64>,
+    user: u64,
+    system: u64,
+    child_user: u64,
+    child_system: u64,
+}
+
+impl CpuTime {
+    pub fn resume(&mut self, now: u64) {
+        self.since = Some(now);
+    }
+
+    pub fn pause(&mut self, now: u64, in_syscall: bool) {
+        if let Some(since) = self.since.take() {
+            let time = if in_syscall { &mut self.system } else { &mut self.user };
+            *time = time.saturating_add(now.saturating_sub(since));
+        }
+    }
+
+    pub fn read(&self, now: u64, in_syscall: bool) -> [u64; 4] {
+        let elapsed = self.since.map_or(0, |since| now.saturating_sub(since));
+        let (user, system) = if in_syscall {
+            (self.user, self.system.saturating_add(elapsed))
+        } else {
+            (self.user.saturating_add(elapsed), self.system)
+        };
+        [user, system, self.child_user, self.child_system]
+    }
+
+    pub fn reap(&mut self, [user, system, descendants_user, descendants_system]: [u64; 4]) {
+        self.child_user = self.child_user.saturating_add(user.saturating_add(descendants_user));
+        self.child_system = self.child_system.saturating_add(system.saturating_add(descendants_system));
+    }
+}
+
 /// Thread Control Block.
 ///
 /// # Layout invariant (critical)
@@ -186,6 +224,13 @@ pub struct Thread {
     pub linux_handler_pc: Option<usize>,
     /// Per-thread save area vaddr for `LinuxContext` (§8.4).
     pub linux_save_area: Option<usize>,
+    pub linux_handler_sp: usize,
+    /// Prevent a timer upcall from overwriting a reflected syscall context.
+    pub linux_in_handler: bool,
+    pub linux_real_timer: crate::kernel::timer::RealTimer,
+    pub cpu_time: CpuTime,
+    #[cfg(target_arch = "aarch64")]
+    pub linux_fpsimd: crate::kernel::trap::context::FpsimdContext,
 
     // ── IPC timeout ──
     /// Deadline in CNTPCT ticks for the current IPC operation (0 = no timeout).
@@ -235,6 +280,12 @@ impl Thread {
             ipc_buffer: IpcBuffer::empty(),
             linux_handler_pc: None,
             linux_save_area: None,
+            linux_handler_sp: 0,
+            linux_in_handler: false,
+            linux_real_timer: crate::kernel::timer::RealTimer::default(),
+            cpu_time: CpuTime::default(),
+            #[cfg(target_arch = "aarch64")]
+            linux_fpsimd: crate::kernel::trap::context::FpsimdContext::EMPTY,
             ipc_deadline: 0,
             parent_tid: None,
             exit_code: 0,
