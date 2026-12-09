@@ -275,7 +275,7 @@ pub(crate) fn uart_putc(c: u8) {
 }
 
 /// Simple hex dump helper for debug prints.
-fn uart_put_hex(mut v: u64) {
+fn uart_put_hex(v: u64) {
     uart_putc(b'0'); uart_putc(b'x');
     for i in 0..16 {
         let nibble = ((v >> (60 - i * 4)) & 0xF) as u8;

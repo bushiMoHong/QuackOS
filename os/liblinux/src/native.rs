@@ -91,6 +91,12 @@ pub unsafe fn map_page(vaddr: usize, prot: usize) -> isize {
     svc1(SYS_MAP_PAGE, vaddr, prot, 0, 0) as isize
 }
 
+/// Allocate a zeroed page, with optional replacement of an existing user page.
+pub unsafe fn map_new_page(vaddr: usize, prot: usize, replace: bool) -> isize {
+    let mode = if replace { 2 } else { 1 };
+    svc1(SYS_MAP_PAGE, vaddr, prot, mode, 0) as isize
+}
+
 pub unsafe fn unmap_page(vaddr: usize) -> isize {
     svc1(SYS_UNMAP_PAGE, vaddr, 0, 0, 0) as isize
 }
@@ -152,11 +158,10 @@ pub unsafe fn clone(flags: usize, child_sp: usize, parent_tid: usize, child_tid:
     svc1_5(SYS_CLONE, flags, child_sp, parent_tid, child_tid, tls) as isize
 }
 
-/// exec(elf_ptr, elf_len, stack_top, bootinfo_ptr) — replace current process
-/// On success this never returns to the caller (TrapFrame is overwritten).
-/// On failure returns negative errno.
-pub unsafe fn exec(elf_ptr: usize, elf_len: usize, stack_top: usize, bootinfo_ptr: usize) -> isize {
-    svc1_5(SYS_EXEC, elf_ptr, elf_len, stack_top, bootinfo_ptr, 0) as isize
+/// Replace the process with the main ELF image and its optional interpreter.
+pub unsafe fn exec(elf_ptr: usize, elf_len: usize, stack_top: usize, bootinfo_ptr: usize,
+                   interp_ptr: usize, interp_len: usize) -> isize {
+    svc1_6(SYS_EXEC, elf_ptr, elf_len, stack_top, bootinfo_ptr, interp_ptr, interp_len) as isize
 }
 
 /// wait4() — wait for a child to exit.

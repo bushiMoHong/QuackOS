@@ -78,10 +78,10 @@ impl NotifyWaitQueue {
 // Notification object
 // ---------------------------------------------------------------------------
 
-pub struct Notification {
-    pub id: NotificationId,
-    pub signaled: bool,
-    pub wait_queue: NotifyWaitQueue,
+struct Notification {
+    id: NotificationId,
+    signaled: bool,
+    wait_queue: NotifyWaitQueue,
 }
 
 impl Notification {

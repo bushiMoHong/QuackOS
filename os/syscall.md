@@ -1,6 +1,6 @@
 | nr  | 名称                         | x0        | x1        | x2        | x3                          | 说明                           |
 | --- | ---------------------------- | --------- | --------- | --------- | --------------------------- | ------------------------------ |
-| 1   | `sys_map_page`               | vaddr     | prot      | –         | –                           | 映射一页物理内存               |
+| 1   | `sys_map_page`               | vaddr     | prot      | mode      | –                           | 映射一页物理内存               |
 | 2   | `sys_unmap_page`             | vaddr     | –         | –         | –                           | 取消映射并释放                 |
 | 3   | `sys_ipc_send`               | ch        | msg_ptr   | msg_len   | –                           | 发送 IPC 消息                  |
 | 4   | `sys_ipc_recv`               | ch        | buf_ptr   | buf_len   | –                           | 接收 IPC 消息                  |
@@ -28,3 +28,6 @@
 | 27  | `sys_cspace_revoke`          | cptr      | –         | –         | –                           | 撤销能力                       |
 | 28  | `sys_cspace_move`            | src       | dest      | –         | –                           | 移动能力                       |
 | 29  | `sys_cspace_delete`          | cptr      | –         | –         | –                           | 删除能力                       |
+
+`sys_map_page` 的 `mode` 为 0 时保留已有物理页并更新权限，为 1 时仅分配新页，为 2 时替换已有用户页。
+`sys_exec` 的可选参数 `x4`、`x5` 分别传递用户态动态链接器的 ELF 缓冲地址和长度。`x4` 为 0 表示静态程序。

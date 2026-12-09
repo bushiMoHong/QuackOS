@@ -24,6 +24,7 @@ pub fn dispatch(
         63  => crate::fs::sys_read(task, a0, a1, a2),
         64  => crate::fs::sys_write(task, a0, a1, a2),
         66  => crate::fs::sys_writev(task, a0, a1, a2),
+        67  => crate::fs::sys_pread64(task, a0, a1, a2, a3),
         72  => crate::fs::sys_pselect6(task, a0, [a1, a2, a3], a4),
         78  => crate::fs::sys_readlinkat(task, a0, a1, a2, a3),
         79  => crate::fs::sys_newfstatat(task, a0, a1, a2, a3),

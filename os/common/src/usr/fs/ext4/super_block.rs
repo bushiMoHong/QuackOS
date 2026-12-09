@@ -3,6 +3,10 @@ use core::fmt::Debug;
 use alloc::vec::Vec;
 use spin::RwLock;
 
+use super::inode::crc32c;
+
+const EXT4_FEATURE_INCOMPAT_CSUM_SEED: u32 = 0x2000;
+
 pub struct Ext4SuperBlock {
     /* 基本信息 */
     pub inodes_count: u32,          // inode总数
@@ -52,8 +56,7 @@ impl SuperBlockInner {
 
 impl Ext4SuperBlock {
     pub fn new(super_block: &Ext4SuperBlockDisk) -> Self {
-        let block_group_count = (super_block.blocks_count_lo + super_block.blocks_per_group - 1)
-            / super_block.blocks_per_group;
+        let block_group_count = super_block.block_group_count() as u32;
         Self {
             inodes_count: super_block.inodes_count,
             blocks_count: super_block.block_count(),
@@ -69,7 +72,11 @@ impl Ext4SuperBlock {
             block_group_count,
             orphan_inodes: RwLock::new(Vec::new()),
             feature_ro_compat: super_block.feature_ro_compat,
-            checksum_seed: super_block.checksum_seed,
+            checksum_seed: if super_block.feature_incompat & EXT4_FEATURE_INCOMPAT_CSUM_SEED != 0 {
+                super_block.checksum_seed
+            } else {
+                crc32c(u32::MAX, &super_block.uuid)
+            },
             inner: RwLock::new(SuperBlockInner::new(
                 super_block.free_inodes_count,
                 super_block.free_blocks_count(),
@@ -253,6 +260,39 @@ impl Ext4SuperBlockDisk {
 
         self.magic == 0xEF53 && self.state == EXT4_VALID_FS
     }
+    pub(super) fn validate_geometry(
+        &self,
+        device_size: usize,
+        desc_size: usize,
+        min_inode_size: usize,
+    ) -> Result<(), &'static str> {
+        if !self.is_valid() {
+            return Err("Expected a clean ext4 filesystem on the whole device");
+        }
+        if self.log_block_size > 2 || self.log_cluster_size != self.log_block_size {
+            return Err("Unsupported ext4 block or cluster size");
+        }
+        let block_size = self.block_size();
+        let blocks = self.block_count();
+        let inode_size = usize::from(self.inode_size);
+        if self.blocks_per_group == 0 || blocks <= u64::from(self.first_data_block)
+            || blocks > (device_size / block_size) as u64
+            || self.inodes_count < 2 || self.inodes_per_group < 2
+            || usize::from(self.desc_size) != desc_size
+            || inode_size < min_inode_size || inode_size > block_size || !inode_size.is_power_of_two()
+        {
+            return Err("Invalid or unsupported ext4 filesystem geometry");
+        }
+        let groups = self.block_group_count();
+        let gdt_start = (1024 / block_size) + 1;
+        if gdt_start + groups.div_ceil(block_size / desc_size) > blocks as usize
+            || u64::from(self.inodes_count) > groups as u64 * u64::from(self.inodes_per_group)
+        {
+            return Err("Invalid ext4 block group table");
+        }
+        Ok(())
+    }
+
     // 单位为字节
     pub fn block_size(&self) -> usize {
         1024 << self.log_block_size
@@ -268,10 +308,8 @@ impl Ext4SuperBlockDisk {
         self.reserved_blocks_count_lo as u64 | ((self.reserved_blocks_count_hi as u64) << 32)
     }
     pub fn block_group_count(&self) -> usize {
-        (((self.blocks_count_lo as u64 | ((self.block_count_hi as u64) << 32))
-            + self.blocks_per_group as u64
-            - 1)
-            / self.blocks_per_group as u64) as usize
+        (self.block_count() - u64::from(self.first_data_block))
+            .div_ceil(u64::from(self.blocks_per_group)) as usize
     }
     pub fn free_blocks_count(&self) -> u64 {
         self.free_blocks_count_lo as u64 | ((self.free_blocks_count_hi as u64) << 32)

@@ -10,7 +10,6 @@
 //! 5. Boot thread becomes the FsServer IPC event loop.
 
 use alloc::sync::Arc;
-use core::arch::asm;
 
 use crate::usr::drivers::VirtIOBlockDev;
 use crate::usr::fs::dev::block_dev::BlockDevice;
@@ -18,11 +17,12 @@ use crate::usr::fs::ext4::fs::Ext4FileSystem;
 use crate::usr::fs::ext4::inode::load_inode;
 use crate::usr::fs::server::FsServer;
 use crate::usr::fs::types::OpenFlags;
+use crate::bootinfo::BootInfo;
 use crate::print_uart;
 use crate::print_uart_hex;
 
 use crate::usr::proc::elf_loader::{
-    load_elf_bytes, map_bootinfo_page, map_user_stack, spawn_user_thread_in_as,
+    load_elf_bytes, load_exec_elf, map_bootinfo_page, map_user_stack, spawn_user_thread_in_as,
     BOOTINFO_VA, USER_STACK_TOP,
 };
 use crate::kernel::bmm::{self, create_kernel_mapped_page_table};
@@ -44,6 +44,8 @@ const LIBLINUX_ELF: &[u8] = include_bytes!("../../../liblinux/target/loongarch64
 const VIRTIO_MMIO_BASE: usize = 0x0a000000;
 #[cfg(target_arch = "riscv64")]
 const VIRTIO_MMIO_BASE: usize = 0x10001000;
+#[cfg(target_arch = "riscv64")]
+const EXTERNAL_VIRTIO_MMIO_BASE: usize = 0x10002000;
 
 // ---------------------------------------------------------------------------
 // BootInfo — passed from kernel to liblinux
@@ -51,19 +53,6 @@ const VIRTIO_MMIO_BASE: usize = 0x10001000;
 
 /// Shared with liblinux at process startup.
 const BOOTINFO_ADDR: usize = BOOTINFO_VA;
-
-#[repr(C)]
-struct BootInfo {
-    program_entry: u64,
-    stack_top: u64,
-    brk: u64,
-    phdr_addr: u64,
-    phent_size: u64,
-    phnum: u64,
-    argc: u64,
-    argv_buf: [u8; 2048],
-    cwd: [u8; 256],
-}
 
 // ---------------------------------------------------------------------------
 // run_init
@@ -83,9 +72,28 @@ pub fn run_init() -> ! {
 
     let ext4_fs = Ext4FileSystem::open(block_device.clone());
     let root_inode = load_inode(2, block_device.clone(), ext4_fs.clone());
-    let fs = Arc::new(FsServer::new(root_inode));
-
+    let fs = FsServer::new(root_inode);
     print_uart("Ext4 filesystem mounted\n");
+
+    #[cfg(target_arch = "riscv64")]
+    let fs = {
+        let mut fs = fs;
+        if let Ok(device) = VirtIOBlockDev::new(EXTERNAL_VIRTIO_MMIO_BASE) {
+            match Ext4FileSystem::try_open(Arc::new(device)) {
+                Ok(external) => match fs.mount_external_disk(external) {
+                    Ok(()) => print_uart("External disk mounted at /dev/sdb\n"),
+                    Err(_) => print_uart("Cannot mount external disk at /dev/sdb\n"),
+                },
+                Err(err) => {
+                    print_uart("Cannot open external disk: ");
+                    print_uart(err);
+                    print_uart("\n");
+                }
+            }
+        }
+        fs
+    };
+    let fs = Arc::new(fs);
 
     // ------------------------------------------------------------------
     // 2. Create isolated page table and load liblinux ELF
@@ -155,12 +163,25 @@ pub fn run_init() -> ! {
         .expect("Failed to read /bin/bash");
     fs.close(0, fd).ok();
 
-    let user_elf = load_elf_bytes(&mut pt, &elf_data)
-        .expect("Failed to load bash ELF");
+    let mut bootinfo = BootInfo::new(USER_STACK_TOP);
+    let elf = crate::elf::parse_elf(&elf_data).expect("Invalid bash ELF");
+    let interpreter = crate::elf::interpreter_path(&elf)
+        .expect("Invalid bash interpreter path")
+        .map(alloc::string::String::from);
+    load_exec_elf(&mut pt, &elf, &mut bootinfo, false).expect("Failed to load bash ELF");
+    drop(elf_data);
+    if let Some(path) = interpreter {
+        let fd = fs.open(0, &path, OpenFlags::O_RDONLY, 0).expect("Failed to open bash interpreter");
+        let stat = fs.fstat(0, fd).expect("Failed to stat bash interpreter");
+        let data = fs.read(0, fd, stat.size as usize).expect("Failed to read bash interpreter");
+        fs.close(0, fd).expect("Failed to close bash interpreter");
+        let elf = crate::elf::parse_elf(&data).expect("Invalid bash interpreter ELF");
+        load_exec_elf(&mut pt, &elf, &mut bootinfo, true).expect("Failed to load bash interpreter");
+    }
     print_uart("bash entry: ");
-    print_uart_hex(user_elf.entry as u64);
+    print_uart_hex(bootinfo.program_entry);
     print_uart(" brk: ");
-    print_uart_hex(user_elf.brk as u64);
+    print_uart_hex(bootinfo.brk);
     print_uart("\n");
 
 
@@ -177,26 +198,14 @@ pub fn run_init() -> ! {
     //    (the isolated PT holds the mapping, not the current shared PT)
     // ------------------------------------------------------------------
     use crate::arch::base::mm::VirtAddr;
-    if !pt.find_pte(crate::arch::base::mm::VirtPageNum::from(BOOTINFO_VA >> 12))
-        .is_some_and(|pte| pte.is_valid())
-    {
-        map_bootinfo_page(&mut pt).expect("Failed to map BootInfo");
-    }
-
-    let mut bootinfo = BootInfo {
-        program_entry: user_elf.entry as u64,
-        stack_top: USER_STACK_TOP as u64,
-        brk: user_elf.brk as u64,
-        phdr_addr: user_elf.phdr_addr as u64,
-        phent_size: user_elf.phent_size as u64,
-        phnum: user_elf.phnum as u64,
-        argc: 1,
-        argv_buf: [0u8; 2048],
-        cwd: [0u8; 256],
-    };
+    map_bootinfo_page(&mut pt).expect("Failed to map BootInfo");
+    bootinfo.argc = 1;
     bootinfo.argv_buf[..9].copy_from_slice(b"/bin/bash");
-    // Set initial working directory to "/"
+    bootinfo.exec_path[..9].copy_from_slice(b"/bin/bash");
     bootinfo.cwd[0] = b'/';
+    let env = b"PS1=$PWD \\$ \0PWD=/\0HOME=/\0";
+    bootinfo.env[..env.len()].copy_from_slice(env);
+    bootinfo.env_size = env.len();
 
     // Translate BOOTINFO_ADDR in the isolated PT to a physical address,
     // then write through the kernel identity mapping (phys == virt).

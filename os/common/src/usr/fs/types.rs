@@ -60,6 +60,7 @@ impl FileType {
 
 #[derive(Debug, Clone)]
 pub struct Kstat {
+    pub dev: u64,
     pub ino: u64,
     pub mode: u16,
     pub nlink: u32,
@@ -81,6 +82,7 @@ pub struct Kstat {
 impl Default for Kstat {
     fn default() -> Self {
         Self {
+            dev: 0,
             ino: 0,
             mode: 0,
             nlink: 1,
@@ -175,15 +177,19 @@ pub enum Errno {
     ENOMEM = 12,
     EACCES = 13,
     EFAULT = 14,
+    EBUSY = 16,
     EEXIST = 17,
+    EXDEV = 18,
     ENODEV = 19,
     ENOTDIR = 20,
     EISDIR = 21,
     EINVAL = 22,
     ENOSPC = 28,
     EROFS = 30,
+    ENAMETOOLONG = 36,
     ENOSYS = 38,
     ENOTEMPTY = 39,
+    ELOOP = 40,
 }
 
 impl fmt::Display for Errno {
@@ -196,15 +202,19 @@ impl fmt::Display for Errno {
             Self::ENOMEM => "Cannot allocate memory",
             Self::EACCES => "Permission denied",
             Self::EFAULT => "Bad address",
+            Self::EBUSY => "Device or resource busy",
             Self::EEXIST => "File exists",
+            Self::EXDEV => "Invalid cross-device link",
             Self::ENODEV => "No such device",
             Self::ENOTDIR => "Not a directory",
             Self::EISDIR => "Is a directory",
             Self::EINVAL => "Invalid argument",
             Self::ENOSPC => "No space left on device",
             Self::EROFS => "Read-only file system",
+            Self::ENAMETOOLONG => "File name too long",
             Self::ENOSYS => "Function not implemented",
             Self::ENOTEMPTY => "Directory not empty",
+            Self::ELOOP => "Too many symbolic links",
         };
         write!(f, "{}", s)
     }

@@ -44,9 +44,34 @@ make run
 cd .. && make
 ```
 
+从仓库根目录启动 RV64 时，可以通过 `EXT_DISK` 指定额外的磁盘镜像。它默认为空。
+指定镜像后，系统会在启动时把镜像里的 ext4 文件系统挂载到 `/dev/sdb`。
+
+```bash
+make run ARCH=rv EXT_DISK=img/sdcard-rv.img
+```
+
+进入 Bash 后运行 `/bin/ls /dev/sdb` 查看磁盘内容。镜像需为干净卸载的裸 ext4 卷。
+
+## 运行动态链接的 Linux 程序
+
+RV64 和 AArch64 的 `execve` 支持动态 ELF。把与程序 ABI 匹配的动态链接器放在
+`readelf -l` 显示的解释器路径，再把 `readelf -d` 列出的共享库放到来宾系统的库目录，
+或通过 `LD_LIBRARY_PATH` 指定位置。程序可以位于外接盘，解释器的绝对路径仍从来宾根目录解析。
+
+例如，`/dev/sdb/musl/entry-dynamic.exe` 使用 RV64 软浮点 ABI，根镜像需要
+`/lib/ld-musl-riscv64-sf.so.1`。放入匹配的 musl 运行时后，可以运行下列两个测试。
+
+```bash
+cd /dev/sdb/musl
+./entry-dynamic.exe snprintf
+./entry-dynamic.exe dlopen
+```
+
 ## 当前状态
 
 - **已支持**：静态链接 musl 程序（bash、helloworld、echo）
+- **已支持**：动态链接 ELF、私有文件映射、用户态动态链接器
 - **已支持**：fork / exec / wait4 进程模型
 - **已支持**：独立地址空间、VirtIO 块设备、ext4 文件系统
 - **进行中**：更多 Linux syscall、信号、管道

@@ -8,13 +8,12 @@ use core::any::Any;
 use super::dentry::{EXT4_DT_DIR, EXT4_DT_LNK, EXT4_DT_REG};
 use super::inode::{
     load_inode, write_inode, Ext4Inode, Ext4InodeDisk, EXT4_EXTENTS_FL, EXT4_INLINE_DATA_FL,
-    S_IALLUGO, S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_ISGID,
+    S_IALLUGO, S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
 };
-use super::MAX_FS_BLOCK_ID;
 
 use crate::usr::fs::dentry::{Dentry, DentryFlags};
 use crate::usr::fs::inode::InodeOp;
-use crate::usr::fs::types::{current_task_uid_gid, Errno, Kstat, SyscallRet, TimeSpec};
+use crate::usr::fs::types::{current_task_uid_gid, Errno, Kstat, SyscallRet};
 
 // ---------------------------------------------------------------------------
 // InodeOp trait implementation for Ext4Inode
@@ -142,7 +141,7 @@ impl InodeOp for Ext4Inode {
 
         let new_inode = Ext4Inode::new(
             mode,
-            EXT4_INLINE_DATA_FL,
+            EXT4_EXTENTS_FL,
             self.ext4_fs.clone(),
             new_inode_num,
             self.block_device.clone(),
@@ -261,7 +260,6 @@ impl InodeOp for Ext4Inode {
         };
 
         // Build an Ext4Inode from the disk inode
-        use alloc::sync::Weak;
         use hashbrown::HashMap;
         use core::sync::atomic::AtomicI32;
         use spin::Mutex;

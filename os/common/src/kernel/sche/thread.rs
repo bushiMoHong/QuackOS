@@ -562,7 +562,7 @@ pub unsafe fn tcb_ptr(id: ThreadId) -> *const Thread {
     let thread = table
         .lookup(id)
         .expect("sche: tcb_ptr on invalid thread");
-    (thread as *const Thread)
+    thread as *const Thread
 }
 
 /// Update the kernel stack top field after modifying the stack layout.

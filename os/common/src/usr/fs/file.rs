@@ -47,7 +47,18 @@ impl File {
         Ok(n)
     }
 
+    pub fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, Errno> {
+        if self.dentry.is_dir() {
+            return Err(Errno::EISDIR);
+        }
+        let inode = self.dentry.inode.read();
+        Ok(inode.as_ref().ok_or(Errno::EIO)?.read(offset, buf))
+    }
+
     pub fn write(&self, buf: &[u8]) -> Result<usize, Errno> {
+        if self.dentry.is_dir() {
+            return Err(Errno::EISDIR);
+        }
         let inode_guard = self.dentry.inode.read();
         let inode = inode_guard.as_ref().ok_or(Errno::EIO)?;
         let pos = *self.pos.read();

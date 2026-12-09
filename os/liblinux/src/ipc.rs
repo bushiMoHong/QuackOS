@@ -21,6 +21,9 @@ const OP_LSEEK:    u8 = 5;
 const OP_WRITE:    u8 = 6;
 const OP_GETDENTS: u8 = 7;
 const OP_READLINK: u8 = 8;
+const OP_PREAD:    u8 = 12;
+const OP_OPEN_NOFOLLOW: u8 = 13;
+const OP_RESOLVED_PATH: u8 = 14;
 
 // ---------------------------------------------------------------------------
 // FS operations
@@ -29,8 +32,16 @@ const OP_READLINK: u8 = 8;
 /// Open a file. Returns FsServer file identifier (fid) on success.
 /// Errors are returned as positive errno values.
 pub fn fs_open(path: &str) -> Result<u64, isize> {
+    open_request(path, OP_OPEN)
+}
+
+pub fn fs_open_nofollow(path: &str) -> Result<u64, isize> {
+    open_request(path, OP_OPEN_NOFOLLOW)
+}
+
+fn open_request(path: &str, op: u8) -> Result<u64, isize> {
     let mut req = [0u8; IPC_MAX];
-    req[0] = OP_OPEN;
+    req[0] = op;
     req[1] = 0; // O_RDONLY
     let n = path.len().min(FS_OPEN_PATH_MAX);
     req[2..2 + n].copy_from_slice(&path.as_bytes()[..n]);
@@ -50,21 +61,71 @@ pub fn fs_open(path: &str) -> Result<u64, isize> {
 
 /// Read from a file.
 pub fn fs_read(fid: u64, buf: &mut [u8]) -> Result<usize, isize> {
-    let mut req = [0u8; IPC_MAX];
+    read_request(fid, buf, None)
+}
+
+/// Fill the buffer from a fixed file offset, leaving the descriptor cursor untouched.
+pub fn fs_read_at(fid: u64, buf: &mut [u8], offset: usize) -> Result<usize, isize> {
+    let mut total = 0;
+    while total < buf.len() {
+        let position = offset.checked_add(total).ok_or(crate::errno::EINVAL)?;
+        match read_request(fid, &mut buf[total..], Some(position)) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) if total > 0 => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+fn read_request(fid: u64, buf: &mut [u8], offset: Option<usize>) -> Result<usize, isize> {
+    let mut req = [0u8; 25];
     req[0] = OP_READ;
     req[1..9].copy_from_slice(&fid.to_le_bytes());
     req[9..17].copy_from_slice(&(buf.len() as u64).to_le_bytes());
+    if let Some(offset) = offset {
+        req[0] = OP_PREAD;
+        req[17..25].copy_from_slice(&(offset as u64).to_le_bytes());
+    }
 
+    read_reply(&req, buf)
+}
+
+/// Retrieve the absolute path after mount and symlink resolution.
+pub fn fs_resolved_path(fid: u64, out: &mut [u8]) -> Result<usize, isize> {
+    let mut total = 0;
+    let mut req = [0u8; 17];
+    req[0] = OP_RESOLVED_PATH;
+    req[1..9].copy_from_slice(&fid.to_le_bytes());
+    loop {
+        req[9..17].copy_from_slice(&(total as u64).to_le_bytes());
+        // The last response can be longer than the caller has room for.
+        let mut part = [0u8; IPC_MAX - 16];
+        let count = read_reply(&req, &mut part)?;
+        let end = total + count;
+        if end > out.len() {
+            return Err(crate::errno::ENAMETOOLONG);
+        }
+        out[total..end].copy_from_slice(&part[..count]);
+        total = end;
+        if count < part.len() {
+            return Ok(total);
+        }
+    }
+}
+
+fn read_reply(req: &[u8], buf: &mut [u8]) -> Result<usize, isize> {
     let mut resp = [0u8; IPC_MAX];
-    let ret = unsafe { native::ipc_call(FS_CHANNEL, req.as_ptr() as usize, IPC_MAX,
+    let ret = unsafe { native::ipc_call(FS_CHANNEL, req.as_ptr() as usize, req.len(),
                                          resp.as_mut_ptr() as usize, IPC_MAX) };
     if ret < 0 { return Err(-ret); }
     let err = i64::from_le_bytes(resp[0..8].try_into().unwrap());
     if err < 0 { return Err(-err as isize); }
 
     let n = u64::from_le_bytes(resp[8..16].try_into().unwrap()) as usize;
-    let copy = n.min(buf.len());
-    buf[..copy].copy_from_slice(&resp[16..16 + copy]);
+    if n > buf.len().min(IPC_MAX - 16) { return Err(crate::errno::EIO); }
+    buf[..n].copy_from_slice(&resp[16..16 + n]);
     Ok(n)
 }
 
@@ -123,6 +184,7 @@ pub fn fs_close(fid: u64) -> Result<(), isize> {
 }
 
 pub struct FileStat {
+    pub dev: u64,
     pub size: u64,
     pub ino: u64,
     pub mode: u32,
@@ -143,6 +205,7 @@ pub fn fs_fstat(fid: u64) -> Result<FileStat, isize> {
     let err = i64::from_le_bytes(resp[0..8].try_into().unwrap());
     if err < 0 { return Err(-err as isize); }
     Ok(FileStat {
+        dev: u64::from_le_bytes(resp[36..44].try_into().unwrap()),
         size: u64::from_le_bytes(resp[8..16].try_into().unwrap()),
         ino: u64::from_le_bytes(resp[16..24].try_into().unwrap()),
         mode: u32::from_le_bytes(resp[24..28].try_into().unwrap()),

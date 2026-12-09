@@ -8,7 +8,7 @@
 //!
 //! | nr | Name                       | x0            | x1         | x2        | x3        |
 //! |----|----------------------------|---------------|------------|-----------|-----------|
-//! | 1  | sys_map_page               | vaddr         | prot_flags | –         | –         |
+//! | 1  | sys_map_page               | vaddr         | prot_flags | mode      | –         |
 //! | 2  | sys_unmap_page             | vaddr         | –          | –         | –         |
 //! | 3  | sys_ipc_send               | endpoint_cptr | msg_ptr    | msg_len   | –         |
 //! | 4  | sys_ipc_recv               | endpoint_cptr | buf_ptr    | buf_len   | –         |
@@ -66,6 +66,8 @@ pub fn store_liblinux_range(start: usize, end: usize, entry: usize) {
 // ---------------------------------------------------------------------------
 
 const EINVAL:   isize = 22;
+const EFAULT:   isize = 14;
+const ENOEXEC:  isize = 8;
 const ENOMEM:   isize = 12;
 const ENOSYS:   isize = 38;
 const EBADF:    isize = 9;
@@ -82,7 +84,7 @@ const ENOTSUP:  isize = 95;
 /// Called from `handle_user_sync` when ESR_EL1 indicates SVC with imm=1.
 /// The syscall number is in `tf.general.x8`.
 pub fn native_syscall_dispatch(nr: u64, tf: &mut TrapFrame) {
-    let tid = crate::kernel::sche::current_thread();
+    let _tid = crate::kernel::sche::current_thread();
     // Syscall tracing disabled for quiet production output.
     // Enable the block below to debug syscall dispatch.
     /*
@@ -206,8 +208,9 @@ fn is_user_page(vaddr: usize) -> bool {
 fn sys_map_page(tf: &mut TrapFrame) {
     let vaddr = tf.general.x0;
     let prot = tf.general.x1;
+    let mode = tf.general.x2;
 
-    if !is_user_page(vaddr) {
+    if mode > 2 || !is_user_page(vaddr) {
         tf.general.x0 = (-EINVAL) as usize;
         return;
     }
@@ -226,12 +229,25 @@ fn sys_map_page(tf: &mut TrapFrame) {
     let vpn = VirtPageNum::from(vaddr >> 12);
     let mut pt = current_page_table();
 
-    // If the page is already mapped (e.g. TLS area pre-mapped by elf_loader),
-    // just update permissions — don't leak the existing physical frame.
-    if pt.find_pte(vpn).is_some_and(|pte| pte.is_valid()) {
-        pt.remap(vpn, flags);
-        tf.general.x0 = 0;
-        return;
+    let existing = pt.find_pte(vpn).filter(|pte| pte.is_valid()).copied();
+    if let Some(old) = existing {
+        if !old.is_user_mapping() {
+            tf.general.x0 = (-EACCES) as usize;
+            return;
+        }
+        match mode {
+            0 => {
+                // brk may revisit the static TLS pages mapped at startup.
+                pt.remap(vpn, flags);
+                tf.general.x0 = 0;
+                return;
+            }
+            1 => {
+                tf.general.x0 = (-EEXIST) as usize;
+                return;
+            }
+            _ => {}
+        }
     }
 
     // Allocate a physical page
@@ -249,6 +265,19 @@ fn sys_map_page(tf: &mut TrapFrame) {
     // Map into current address space
     use crate::arch::base::mm::PhysPageNum;
     let ppn = PhysPageNum::from(pa >> 12);
+
+    if let Some(old) = existing {
+        pt.unmap(vpn);
+        if pt.map(vpn, ppn, flags).is_err() {
+            let _ = pt.map(vpn, old.ppn(), old.flags());
+            crate::arch::base::mm::free_page(pa);
+            tf.general.x0 = (-ENOMEM) as usize;
+            return;
+        }
+        crate::arch::base::mm::free_page(old.ppn().0 << 12);
+        tf.general.x0 = 0;
+        return;
+    }
 
     tf.general.x0 = match pt.map(vpn, ppn, flags) {
         Ok(()) => 0,
@@ -279,7 +308,7 @@ fn sys_unmap_page(tf: &mut TrapFrame) {
     let vpn = crate::arch::base::mm::VirtPageNum::from(vaddr >> 12);
 
     // Find the PTE to get the physical address for freeing
-    if let Some(pte) = pt.find_pte(vpn).filter(|pte| pte.is_valid()) {
+    if let Some(pte) = pt.find_pte(vpn).filter(|pte| pte.is_valid() && pte.is_user_mapping()) {
         let pa = pte.ppn().0 << crate::arch::base::config::PAGE_SHIFT;
         pt.unmap(vpn);
         crate::arch::base::mm::free_page(pa);
@@ -442,12 +471,12 @@ fn sys_ipc_call(tf: &mut TrapFrame) {
     let recv_len = tf.general.x4;
 
     // Save tf pointer for debug comparison
-    let tf_ptr_before: usize = tf as *const TrapFrame as usize;
+    let _tf_ptr_before: usize = tf as *const TrapFrame as usize;
     // Read x19 via asm to compare with Rust-level tf reference
-    let x19_before = crate::arch::base::cpu::get_tcb_ptr();
+    let _x19_before = crate::arch::base::cpu::get_tcb_ptr();
 
     // Send phase: set up registers and call sys_ipc_send
-    let saved_x0 = tf.general.x0; let saved_x1 = tf.general.x1; let saved_x2 = tf.general.x2;
+    let _saved_x0 = tf.general.x0; let saved_x1 = tf.general.x1; let saved_x2 = tf.general.x2;
     tf.general.x0 = ch_raw as usize; tf.general.x1 = send_ptr; tf.general.x2 = send_len;
     sys_ipc_send(tf);
     if tf.general.x0 != 0 { return; }
@@ -460,8 +489,8 @@ fn sys_ipc_call(tf: &mut TrapFrame) {
     // crate::print_uart("[call_post_recv]\n");
 
     // DEBUG: check if tf changed during recv
-    let tf_ptr_after: usize = tf as *const TrapFrame as usize;
-    let x19_after = crate::arch::base::cpu::get_tcb_ptr();
+    let _tf_ptr_after: usize = tf as *const TrapFrame as usize;
+    let _x19_after = crate::arch::base::cpu::get_tcb_ptr();
     let tid = crate::kernel::sche::current_thread();
     if false && tid.0 & 0xFFFF <= 3 {
         // crate::print_uart("[ipc_call_debug] tid=");
@@ -514,7 +543,6 @@ fn sys_create_thread(tf: &mut TrapFrame) {
     let stack_top = tf.general.x1;
     let arg = tf.general.x2;
 
-    use crate::arch::base::mm::alloc_page;
     use crate::arch::base::config::PAGE_SIZE;
     use crate::kernel::sche::{self, enqueue_ready};
     use core::ptr::write_volatile;
@@ -736,9 +764,13 @@ fn sys_mprotect(tf: &mut TrapFrame) {
     let mut pt = current_page_table();
     let vpn = crate::arch::base::mm::VirtPageNum::from(vaddr >> 12);
 
-    match pt.find_pte(vpn).filter(|pte| pte.is_valid()) {
+    match pt.find_pte(vpn).filter(|pte| pte.is_valid() && pte.is_user_mapping()) {
         Some(_) => {
             pt.remap(vpn, flags);
+            #[cfg(target_arch = "riscv64")]
+            if prot & 4 != 0 {
+                unsafe { core::arch::asm!("fence.i"); }
+            }
             tf.general.x0 = 0;
         }
         None => {
@@ -859,7 +891,7 @@ fn sys_clone(tf: &mut TrapFrame) {
     use crate::kernel::bmm;
     use crate::kernel::sche;
     use crate::usr::proc::elf_loader;
-    use crate::arch::base::mm::{alloc_page, alloc_pages_contig, free_page, free_page_range, watch_pa_range, VirtAddr};
+    use crate::arch::base::mm::{free_page_range, VirtAddr};
     use core::ptr::write_volatile;
 
     let flags          = tf.general.x0;
@@ -1069,61 +1101,74 @@ fn sys_clone(tf: &mut TrapFrame) {
     tf.general.x0 = child_tid.0 as usize;
 }
 
+fn copy_exec_input(mut src: usize, mut dst: *mut u8, len: usize) -> Result<(), isize> {
+    use crate::arch::base::config::PAGE_SIZE;
+    use crate::arch::base::mm::VirtPageNum;
+    use crate::kernel::bmm::is_user_address;
+
+    let end = src.checked_add(len).ok_or(EFAULT)?;
+    if src == 0 || !is_user_address(end.saturating_sub(1)) {
+        return Err(EFAULT);
+    }
+    let pt = current_page_table();
+    while src < end {
+        let offset = src % PAGE_SIZE;
+        let page = pt.find_pte(VirtPageNum::from(src >> 12))
+            .filter(|pte| pte.is_valid() && pte.is_user() && pte.readable())
+            .ok_or(EFAULT)?;
+        let pa = (page.ppn().0 << 12) + offset;
+        let copied = (end - src).min(PAGE_SIZE - offset);
+        unsafe {
+            core::ptr::copy_nonoverlapping(pa as *const u8, dst, copied);
+            dst = dst.add(copied);
+        }
+        src += copied;
+    }
+    Ok(())
+}
+
+fn read_exec_image(ptr: usize, len: usize) -> Result<alloc::vec::Vec<u8>, isize> {
+    if len == 0 || len > 16 * 1024 * 1024 {
+        return Err(ENOEXEC);
+    }
+    let mut bytes = alloc::vec::Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+    bytes.resize(len, 0);
+    copy_exec_input(ptr, bytes.as_mut_ptr(), len)?;
+    Ok(bytes)
+}
+
 // ---------------------------------------------------------------------------
 // 16. sys_exec — replace current address space with a new ELF (execve)
 // ---------------------------------------------------------------------------
-// args: x0 = elf_data_ptr (user-space ELF buffer)
-//       x1 = elf_len       (length in bytes)
-//       x2 = stack_top     (top of user stack for new process)
-//       x3 = bootinfo_ptr  (user-space BootInfo for the new program)
-// returns: does not return on success (TrapFrame is overwritten)
+// Args: main ELF pointer/length, stack top, BootInfo pointer, interpreter pointer/length.
+// On success the old address space is replaced and the syscall does not return.
 fn sys_exec(tf: &mut TrapFrame) {
+    use crate::bootinfo::BootInfo;
     use crate::kernel::bmm;
-    use crate::usr::proc::elf_loader;
-    use alloc::vec;
+    use crate::usr::proc::elf_loader::{self, BOOTINFO_VA};
 
-    use elf_loader::BOOTINFO_VA;
-
-    let elf_ptr      = tf.general.x0;
-    let elf_len      = tf.general.x1;
-    let stack_top    = tf.general.x2;
+    let elf_ptr = tf.general.x0;
+    let elf_len = tf.general.x1;
+    let stack_top = tf.general.x2;
     let bootinfo_ptr = tf.general.x3;
+    let interp_ptr = tf.general.x4;
+    let interp_len = if interp_ptr != 0 { tf.general.x5 } else { 0 };
 
-    // crate::print_uart("[exec] sys_exec called ptr=");
-    // crate::print_uart_hex(elf_ptr as u64);
-    // crate::print_uart(" len=");
-    // crate::print_uart_hex(elf_len as u64);
-    // crate::print_uart("\n");
-
-    // Validate
-    if elf_len == 0 || elf_len > 1024 * 1024 * 16 {
-        // crate::print_uart("[exec] FAIL: invalid elf_len\n");
-        tf.general.x0 = (-EINVAL) as usize;
-        return;
-    }
-    if stack_top & 0xF != 0 || !crate::kernel::bmm::is_user_address(stack_top) {
-        // crate::print_uart("[exec] FAIL: invalid stack_top\n");
+    if stack_top != elf_loader::USER_STACK_TOP {
         tf.general.x0 = (-EINVAL) as usize;
         return;
     }
 
-    // Copy ELF data from user space
-    let mut elf_buf = vec![0u8; elf_len as usize];
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            elf_ptr as *const u8,
-            elf_buf.as_mut_ptr(),
-            elf_len as usize,
-        );
+    let mut bootinfo = core::mem::MaybeUninit::<BootInfo>::uninit();
+    if copy_exec_input(bootinfo_ptr, bootinfo.as_mut_ptr().cast(), core::mem::size_of::<BootInfo>()).is_err() {
+        tf.general.x0 = (-EFAULT) as usize;
+        return;
     }
-
-    // Copy BootInfo from user space (extended with argc/argv)
-    #[repr(C)]
-    struct BootInfo { program_entry: u64, stack_top: u64, brk: u64,
-                      phdr_addr: u64, phent_size: u64, phnum: u64,
-                      argc: u64, argv_buf: [u8; 2048],
-                      cwd: [u8; 256], }
-    let bootinfo = unsafe { core::ptr::read_volatile(bootinfo_ptr as *const BootInfo) };
+    let mut bootinfo = unsafe { bootinfo.assume_init() };
+    bootinfo.stack_top = stack_top as u64;
+    bootinfo.interpreter_base = 0;
+    bootinfo.interpreter_entry = 0;
 
     // Create a new page table with kernel identity mappings
     let mut pt = match bmm::create_kernel_mapped_page_table() {
@@ -1148,12 +1193,6 @@ fn sys_exec(tf: &mut TrapFrame) {
     let current_tid = crate::kernel::sche::current_thread();
     let old_asid_val = crate::kernel::sche::with_thread(current_tid, |t| t.asid).unwrap_or(0);
 
-    #[cfg(target_arch = "aarch64")]
-    if old_asid_val == 0x10000 {
-        crate::print_uart("\n*** BUG: sys_exec freeing bash's AS! old_asid=0x10000 ***\n");
-        loop { unsafe { core::arch::asm!("wfi"); } }
-    }
-
     let old_asid = bmm::AddressSpaceId(old_asid_val);
     if !matches!(
         bmm::with_page_table_mut(old_asid, |old_pt| {
@@ -1165,11 +1204,24 @@ fn sys_exec(tf: &mut TrapFrame) {
         return;
     }
 
-    // Load the new Linux ELF into the page table
-    // crate::print_uart("[exec] loading new ELF...\n");
-    if let Err(_) = elf_loader::load_elf_bytes(&mut pt, &elf_buf) {
-        // crate::print_uart("[exec] FAIL: load_elf_bytes\n");
-        tf.general.x0 = (-EINVAL) as usize;
+    let load_result = (|| {
+        let elf_data = read_exec_image(elf_ptr, elf_len)?;
+        let elf = crate::elf::parse_elf(&elf_data).map_err(|_| ENOEXEC)?;
+        let requires_interpreter = crate::elf::interpreter_path(&elf).map_err(|_| ENOEXEC)?.is_some();
+        if requires_interpreter != (interp_len != 0) {
+            return Err(ENOEXEC);
+        }
+        elf_loader::load_exec_elf(&mut pt, &elf, &mut bootinfo, false).map_err(|_| ENOEXEC)?;
+        drop(elf_data);
+        if requires_interpreter {
+            let interp_data = read_exec_image(interp_ptr, interp_len)?;
+            let interpreter = crate::elf::parse_elf(&interp_data).map_err(|_| ENOEXEC)?;
+            elf_loader::load_exec_elf(&mut pt, &interpreter, &mut bootinfo, true).map_err(|_| ENOEXEC)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = load_result {
+        tf.general.x0 = (-err) as usize;
         return;
     }
 
@@ -1249,26 +1301,8 @@ fn sys_exec(tf: &mut TrapFrame) {
 
     crate::arch::base::cpu::set_page_table_root(new_ttbr0);
 
-    #[cfg(target_arch = "aarch64")]
-    // Detach liblinux PTEs from the old page table BEFORE freeing it.
-    if old_asid_val != 0 {
-        let old_asid = bmm::AddressSpaceId(old_asid_val);
-        let _ = bmm::with_page_table_mut(old_asid, |old_pt| {
-            use crate::arch::base::mm::VirtPageNum;
-            let page_size = crate::arch::base::config::PAGE_SIZE;
-            let mut va = lib_start & !(page_size - 1);
-            let end = (lib_end + page_size - 1) & !(page_size - 1);
-            while va < end {
-                let vpn = VirtPageNum::from(va >> 12);
-                if old_pt.find_pte(vpn).map_or(false, |pte| pte.is_valid()) {
-                    old_pt.unmap(vpn);
-                }
-                va += page_size;
-            }
-        });
-    }
-
-    // Free the old AS — TTBR0 points to the new one.
+    // Liblinux pages were copied into the new address space, so the entire old
+    // address space can be freed after switching the page-table root.
     if old_asid_val != 0 {
         bmm::unregister_address_space(bmm::AddressSpaceId(old_asid_val));
     }
@@ -1556,7 +1590,7 @@ fn sys_ipc_call_timeout(tf: &mut TrapFrame) {
     let timeout_ms = tf.general.x5 as u32;
 
     // Send phase
-    let saved_x0 = tf.general.x0; let saved_x1 = tf.general.x1; let saved_x2 = tf.general.x2;
+    let _saved_x0 = tf.general.x0; let saved_x1 = tf.general.x1; let saved_x2 = tf.general.x2;
     let saved_x3 = tf.general.x3; let saved_x4 = tf.general.x4;
     tf.general.x0 = ch_raw as usize; tf.general.x1 = send_ptr; tf.general.x2 = send_len;
     sys_ipc_send(tf);

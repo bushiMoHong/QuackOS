@@ -1,6 +1,7 @@
 //! File System server — user-space IPC server that handles all filesystem
 //! requests.  Single-threaded event loop + worker thread pool for block I/O.
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -9,28 +10,20 @@ use alloc::vec::Vec;
 use spin::RwLock;
 
 use super::dentry::{Dentry, DentryFlags};
+#[cfg(target_arch = "riscv64")]
+use super::ext4::{fs::Ext4FileSystem, inode::load_inode};
 use super::file::{FdTable, File};
 use super::inode::InodeOp;
+use super::mount::ExternalMount;
+#[cfg(target_arch = "riscv64")]
+use super::mount::VirtualDevDirectory;
 use super::types::{Errno, Kstat, OpenFlags, SeekWhence};
 
 use crate::print_uart;
-use crate::print_uart_hex;
 use crate::kernel::ipc::channel::{ChannelId, with_channel, SendMatch, RecvMatch};
-use crate::kernel::ipc::message::{Message, ShortPayload, ProcessId};
+use crate::kernel::ipc::message::{Message, ShortPayload};
 use crate::kernel::ipc::{deliver, wake, get_ipc_buffer};
 use crate::kernel::sche::{self, block_current, IpcState};
-
-fn dbg_dentry(tag: &str, d: &Dentry) {
-    print_uart("[dbg] ");
-    print_uart(tag);
-    print_uart(" path=");
-    print_uart(&d.absolute_path);
-    print_uart(" neg=");
-    print_uart(if d.is_negative() { "Y" } else { "N" });
-    print_uart(" inode=");
-    print_uart(if d.inode.read().is_some() { "Y" } else { "N" });
-    print_uart("\n");
-}
 
 // ---------------------------------------------------------------------------
 // FS IPC protocol constants (Phase 0)
@@ -51,6 +44,9 @@ const OP_READLINK: u8 = 8;
 const OP_CREATE:   u8 = 9;
 const OP_UNLINK:   u8 = 10;
 const OP_RENAME:   u8 = 11;
+const OP_PREAD:    u8 = 12;
+const OP_OPEN_NOFOLLOW: u8 = 13;
+const OP_RESOLVED_PATH: u8 = 14;
 
 // ---------------------------------------------------------------------------
 // Kernel-internal IPC helpers
@@ -147,6 +143,7 @@ fn kernel_send(channel_id: ChannelId, data: &[u8]) {
 pub struct FsServer {
     /// Global root dentry.
     pub root: Arc<Dentry>,
+    external: Option<ExternalMount>,
     /// Per-process file descriptor tables.
     pub fd_tables: RwLock<BTreeMap<u32, FdTable>>,
 }
@@ -161,103 +158,141 @@ impl FsServer {
         // print_uart("\n");
         Self {
             root,
+            external: None,
             fd_tables: RwLock::new(BTreeMap::new()),
         }
     }
 
-    /// Path walk: resolve `path` relative to `root`, returning the target
-    /// Dentry and its parent.
-    pub fn path_walk(
-        root: &Arc<Dentry>,
-        path: &str,
-    ) -> Result<(Arc<Dentry>, Arc<Dentry>), Errno> {
-        let components: Vec<&str> = path
-            .trim_start_matches('/')
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        // print_uart("[walk] path=");
-        // print_uart(path);
-        // print_uart(" comps=");
-        // print_uart_hex(components.len() as u64);
-        // print_uart("\n");
-
-        if components.is_empty() {
-            return Ok((root.clone(), root.clone()));
+    /// Attach a second ext4 volume to the boot namespace.
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn mount_external_disk(&mut self, filesystem: Arc<Ext4FileSystem>) -> Result<(), Errno> {
+        if self.external.is_some() {
+            return Err(Errno::EBUSY);
         }
-
-        let mut current = root.clone();
-        for &name in &components[..components.len() - 1] {
-            // print_uart("[walk] comp=");
-            // print_uart(name);
-            // print_uart(" parent_inode=");
-            // print_uart(if current.inode.read().is_some() { "Y" } else { "N" });
-            // print_uart("\n");
-
-            let next = if let Some(child) = current.lookup_child(name) {
-                // print_uart("[walk]   dcache hit\n");
-                child
-            } else {
-                // 关键：把 inode_opt 的借用限制在块内，避免持锁打印
-                let maybe_child = {
-                    let inode_opt = current.inode.read();
-                    inode_opt
-                        .as_ref()
-                        .map(|inode| inode.lookup(name, current.clone()))
-                };
-                match maybe_child {
-                    Some(child) => {
-                        // dbg_dentry("[walk]   lookup", &child);
-                        current
-                            .children
-                            .write()
-                            .insert(name.into(), Arc::downgrade(&child));
-                        child
-                    }
-                    None => {
-                        // print_uart("[walk]   parent inode is None -> ENOENT\n");
-                        return Err(Errno::ENOENT);
-                    }
-                }
-            };
-            current = next;
-        }
-
-        let last_name = components.last().unwrap();
-        // print_uart("[walk] last=");
-        // print_uart(last_name);
-        // print_uart(" parent_inode=");
-        // print_uart(if current.inode.read().is_some() { "Y" } else { "N" });
-        // print_uart("\n");
-
-        let target = if let Some(child) = current.lookup_child(last_name) {
-            // print_uart("[walk]   dcache hit\n");
-            child
+        let (existing_dev, _) = Self::path_walk(&self.root, "/dev")?;
+        let virtual_dev = existing_dev.is_negative();
+        let dev_dir = if virtual_dev {
+            Dentry::new(
+                "/dev".into(), Some(self.root.clone()), DentryFlags::DIRECTORY,
+                Some(Arc::new(VirtualDevDirectory)),
+            )
+        } else if existing_dev.is_dir() {
+            existing_dev
         } else {
-            let maybe_child = {
-                let inode_opt = current.inode.read();
-                inode_opt
-                    .as_ref()
-                    .map(|inode| inode.lookup(last_name, current.clone()))
-            };
-            match maybe_child {
-                Some(child) => {
-                    // dbg_dentry("[walk]   lookup", &child);
-                    current
-                        .children
-                        .write()
-                        .insert((*last_name).into(), Arc::downgrade(&child));
-                    child
-                }
-                None => {
-                    // print_uart("[walk]   parent inode is None -> ENOENT\n");
-                    return Err(Errno::ENOENT);
-                }
-            }
+            return Err(Errno::ENOTDIR);
         };
 
-        Ok((target, current))
+        let (existing, _) = Self::walk_from(&self.root, &dev_dir, "sdb", false)?;
+        let virtual_disk_entry = existing.is_negative();
+        if !virtual_disk_entry && !existing.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+
+        let inode = load_inode(2, filesystem.block_device.clone(), filesystem.clone());
+        if !inode.is_dir() {
+            return Err(Errno::EINVAL);
+        }
+        let mut flags = DentryFlags::DIRECTORY;
+        flags.insert(DentryFlags::MOUNT_POINT);
+        let root = Dentry::new("/dev/sdb".into(), Some(dev_dir.clone()), flags, Some(inode));
+
+        dev_dir.children.write().insert("sdb".into(), Arc::downgrade(&root));
+        if virtual_dev {
+            self.root.children.write().insert("dev".into(), Arc::downgrade(&dev_dir));
+        }
+        self.external = Some(ExternalMount { _filesystem: filesystem, dev_dir, root, virtual_dev, virtual_disk_entry });
+        Ok(())
+    }
+
+    /// Resolve a path through the dentry tree, keeping the final symlink.
+    pub fn path_walk(root: &Arc<Dentry>, path: &str) -> Result<(Arc<Dentry>, Arc<Dentry>), Errno> {
+        Self::walk_from(root, root, path, false)
+    }
+
+    fn walk_from(
+        root: &Arc<Dentry>,
+        start: &Arc<Dentry>,
+        path: &str,
+        follow_final: bool,
+    ) -> Result<(Arc<Dentry>, Arc<Dentry>), Errno> {
+        let mut current = start.clone();
+        let mut path = Cow::Borrowed(path);
+        let mut cursor = 0;
+        let mut links = 0;
+        loop {
+            let remaining = path[cursor..].trim_start_matches('/');
+            if remaining.is_empty() {
+                break;
+            }
+            if current.is_negative() {
+                return Err(Errno::ENOENT);
+            }
+            if !current.is_dir() {
+                return Err(Errno::ENOTDIR);
+            }
+            let length = remaining.find('/').unwrap_or(remaining.len());
+            let (name, rest) = remaining.split_at(length);
+            cursor = path.len() - rest.len();
+            match name {
+                "." => continue,
+                ".." => {
+                    current = current.get_parent().unwrap_or_else(|| root.clone());
+                    continue;
+                }
+                _ => {}
+            }
+            let child = if let Some(child) = current.lookup_child(name) {
+                child
+            } else {
+                let inode = current.inode.read().clone().ok_or(Errno::ENOENT)?;
+                let child = inode.lookup(name, current.clone());
+                current.insert_child(name.into(), child)
+            };
+            if (follow_final || !rest.is_empty()) && child.flags.read().contains(DentryFlags::SYMLINK) {
+                links += 1;
+                if links > 40 {
+                    return Err(Errno::ELOOP);
+                }
+                let inode = child.inode.read().clone().ok_or(Errno::ENOENT)?;
+                let mut target = inode.read_link()?;
+                if target.is_empty() {
+                    return Err(Errno::ENOENT);
+                }
+                if target.len() + rest.len() > 4096 {
+                    return Err(Errno::ENAMETOOLONG);
+                }
+                if target.starts_with('/') {
+                    current = root.clone();
+                }
+                target.push_str(rest);
+                path = Cow::Owned(target);
+                cursor = 0;
+            } else {
+                current = child;
+            }
+        }
+        let parent = current.get_parent().unwrap_or_else(|| current.clone());
+        Ok((current, parent))
+    }
+
+    fn is_external(&self, dentry: &Arc<Dentry>) -> bool {
+        self.external.as_ref().is_some_and(|disk| disk.contains(dentry))
+    }
+
+    fn is_virtual_dev(&self, dentry: &Arc<Dentry>) -> bool {
+        self.external.as_ref().is_some_and(|disk| disk.virtual_dev && Arc::ptr_eq(&disk.dev_dir, dentry))
+    }
+
+    fn check_mount_mutation(&self, dentry: &Arc<Dentry>, parent: &Arc<Dentry>) -> Result<(), Errno> {
+        if dentry.flags.read().contains(DentryFlags::MOUNT_POINT)
+            || self.external.as_ref().is_some_and(|disk| Arc::ptr_eq(&disk.dev_dir, dentry))
+        {
+            return Err(Errno::EBUSY);
+        }
+        if self.is_virtual_dev(parent) {
+            return Err(Errno::EROFS);
+        }
+        Ok(())
     }
 
     /// Open a file for a process, returning the fd.
@@ -268,27 +303,17 @@ impl FsServer {
         flags: OpenFlags,
         _mode: u16,
     ) -> Result<usize, Errno> {
-        // print_uart("[open] path=");
-        // print_uart(path);
-        // print_uart("\n");
+        self.open_path(pid, path, flags, true)
+    }
 
-        let (dentry, _parent) = match Self::path_walk(&self.root, path) {
-            Ok(v) => v,
-            Err(e) => {
-                // print_uart("[open] path_walk Err errno=");
-                // print_uart_hex(e as i64 as u64);
-                // print_uart("\n");
-                return Err(e);
-            }
-        };
-
-        // dbg_dentry("[open] result", &dentry);
-
+    fn open_path(&self, pid: u32, path: &str, flags: OpenFlags, follow_final: bool) -> Result<usize, Errno> {
+        let (dentry, parent) = Self::walk_from(&self.root, &self.root, path, follow_final)?;
         if dentry.is_negative() && !flags.contains(OpenFlags::O_CREAT) {
-            // print_uart("[open] negative dentry + no O_CREAT -> ENOENT\n");
             return Err(Errno::ENOENT);
         }
-
+        if dentry.is_negative() {
+            self.check_mount_mutation(&dentry, &parent)?;
+        }
         let file = Arc::new(File::new(dentry, flags));
         let mut tables = self.fd_tables.write();
         let table = tables.entry(pid).or_insert_with(FdTable::new);
@@ -297,31 +322,7 @@ impl FsServer {
 
     /// Read symlink target. Does NOT follow the last component.
     pub fn readlink(&self, path: &str) -> Result<String, Errno> {
-        // Split into parent directory + last component
-        let (dir, name) = match path.rsplit_once('/') {
-            Some(("", name)) if path.starts_with('/') => ("/", name),
-            Some((dir, name)) if !dir.is_empty() => (dir, name),
-            Some((_, name)) => ("/", name),
-            None => return Err(Errno::EINVAL),
-        };
-
-        let (parent_dentry, _) = Self::path_walk(&self.root, dir)?;
-        let target = if let Some(child) = parent_dentry.lookup_child(name) {
-            child
-        } else {
-            let inode_opt = parent_dentry.inode.read();
-            if let Some(ref inode) = *inode_opt {
-                let child = inode.lookup(name, parent_dentry.clone());
-                parent_dentry
-                    .children
-                    .write()
-                    .insert(name.into(), Arc::downgrade(&child));
-                child
-            } else {
-                return Err(Errno::ENOENT);
-            }
-        };
-
+        let (target, _) = Self::path_walk(&self.root, path)?;
         let inode_opt = target.inode.read();
         match *inode_opt {
             Some(ref inode) => inode.read_link(),
@@ -376,15 +377,17 @@ impl FsServer {
         Ok(new_pos)
     }
 
+    fn stat_dentry(&self, dentry: &Arc<Dentry>) -> Result<Kstat, Errno> {
+        let inode = dentry.inode.read().clone().ok_or(Errno::ENOENT)?;
+        let mut stat = inode.get_stat();
+        stat.dev = u64::from(self.is_external(dentry));
+        Ok(stat)
+    }
+
     /// Get file metadata by path.
     pub fn stat(&self, _pid: u32, path: &str) -> Result<Kstat, Errno> {
-        let (dentry, _) = Self::path_walk(&self.root, path)?;
-        let inode_opt = dentry.inode.read().clone();
-        if let Some(ref inode) = inode_opt {
-            Ok(inode.get_stat())
-        } else {
-            Err(Errno::ENOENT)
-        }
+        let (dentry, _) = Self::walk_from(&self.root, &self.root, path, true)?;
+        self.stat_dentry(&dentry)
     }
 
     /// Get file metadata by fd.
@@ -392,12 +395,7 @@ impl FsServer {
         let tables = self.fd_tables.read();
         let table = tables.get(&pid).ok_or(Errno::EBADF)?;
         let file = table.get_file(fd).ok_or(Errno::EBADF)?;
-        let inode_opt = file.dentry.inode.read().clone();
-        if let Some(ref inode) = inode_opt {
-            Ok(inode.get_stat())
-        } else {
-            Err(Errno::EBADF)
-        }
+        self.stat_dentry(&file.dentry).map_err(|_| Errno::EBADF)
     }
 
     /// Read directory entries.
@@ -407,7 +405,10 @@ impl FsServer {
         let file = table.get_file(fd).ok_or(Errno::EBADF)?;
         if file.dentry.flags.read().contains(DentryFlags::DIRECTORY) {
             let mut buf = vec![0u8; count];
-            let (_, n) = file.getdents(&mut buf);
+            let n = match &self.external {
+                Some(disk) => disk.getdents(&self.root, file, &mut buf),
+                None => file.getdents(&mut buf).1,
+            };
             buf.truncate(n);
             Ok(buf)
         } else {
@@ -418,6 +419,7 @@ impl FsServer {
     /// Create a new file.
     pub fn create(&self, _pid: u32, path: &str, mode: u16) -> Result<(), Errno> {
         let (dentry, parent_dentry) = Self::path_walk(&self.root, path)?;
+        self.check_mount_mutation(&dentry, &parent_dentry)?;
         if !dentry.is_negative() {
             return Err(Errno::EEXIST);
         }
@@ -433,6 +435,7 @@ impl FsServer {
     /// Create a new directory.
     pub fn mkdir(&self, _pid: u32, path: &str, mode: u16) -> Result<(), Errno> {
         let (dentry, parent_dentry) = Self::path_walk(&self.root, path)?;
+        self.check_mount_mutation(&dentry, &parent_dentry)?;
         if !dentry.is_negative() {
             return Err(Errno::EEXIST);
         }
@@ -450,6 +453,11 @@ impl FsServer {
         let (src_dentry, src_parent) = Self::path_walk(&self.root, old_path)?;
         if src_dentry.is_negative() { return Err(Errno::ENOENT); }
         let (dst_dentry, dst_parent) = Self::path_walk(&self.root, new_path)?;
+        self.check_mount_mutation(&src_dentry, &src_parent)?;
+        self.check_mount_mutation(&dst_dentry, &dst_parent)?;
+        if self.is_external(&src_parent) != self.is_external(&dst_parent) {
+            return Err(Errno::EXDEV);
+        }
         let dst_pinode = dst_parent.inode.read().clone();
         if let Some(ref pinode) = dst_pinode {
             // Remove old name from source parent
@@ -468,6 +476,7 @@ impl FsServer {
     /// Remove a file (unlink).
     pub fn unlink(&self, path: &str) -> Result<(), Errno> {
         let (dentry, parent_dentry) = Self::path_walk(&self.root, path)?;
+        self.check_mount_mutation(&dentry, &parent_dentry)?;
         if dentry.is_negative() { return Err(Errno::ENOENT); }
         let pinode = parent_dentry.inode.read().clone();
         if let Some(ref inode) = pinode {
@@ -489,7 +498,7 @@ impl FsServer {
         let mut resp = vec![0u8; 256];
 
         match op {
-            OP_OPEN => {
+            OP_OPEN | OP_OPEN_NOFOLLOW => {
                 // req: [op:u8][flags:u8][path:...]
                 let flags_byte = *req.get(1).unwrap_or(&0);
                 let path_bytes = &req[2..];
@@ -497,7 +506,7 @@ impl FsServer {
                 let path = core::str::from_utf8(&path_bytes[..path_len]).unwrap_or("/");
                 let oflags = OpenFlags::from_raw(flags_byte as u32);
 
-                match self.open(0, path, oflags, 0) {
+                match self.open_path(0, path, oflags, op != OP_OPEN_NOFOLLOW) {
                     Ok(fd) => {
                         resp[0..8].copy_from_slice(&0i64.to_le_bytes());
                         resp[8..16].copy_from_slice(&(fd as u64).to_le_bytes());
@@ -507,32 +516,52 @@ impl FsServer {
                     }
                 }
             }
-            OP_READ => {
-                // req: [op:u8][fd:u64 LE][count:u64 LE]
-                let fd = u64::from_le_bytes(req.get(1..9).map(|s| s.try_into().unwrap()).unwrap_or([0; 8])) as usize;
-                let count = u64::from_le_bytes(req.get(9..17).map(|s| s.try_into().unwrap()).unwrap_or([0; 8])) as usize;
-
+            OP_READ | OP_PREAD => {
+                // [op][fd:u64][count:u64][offset:u64 for OP_PREAD]
+                let required = if op == OP_PREAD { 25 } else { 17 };
+                if req.len() < required {
+                    resp[..8].copy_from_slice(&(-(Errno::EINVAL as i64)).to_le_bytes());
+                    return resp;
+                }
+                let fd = u64::from_le_bytes(req[1..9].try_into().unwrap()) as usize;
+                let count = u64::from_le_bytes(req[9..17].try_into().unwrap()) as usize;
                 let tables = self.fd_tables.read();
-                if let Some(table) = tables.get(&0) {
-                    if let Some(file) = table.get_file(fd) {
-                        let mut buf = vec![0u8; count.min(240)]; // 256 - 8 retval - 8 actual_len
-                        match file.read(&mut buf) {                    // ← 改这里
-                            Ok(n) => {
-                                buf.truncate(n);
-                                resp[0..8].copy_from_slice(&0i64.to_le_bytes());
-                                resp[8..16].copy_from_slice(&(n as u64).to_le_bytes());
-                                let copy_len = n.min(resp.len() - 16);
-                                resp[16..16 + copy_len].copy_from_slice(&buf[..copy_len]);
-                            }
-                            Err(e) => {
-                                resp[0..8].copy_from_slice(&(-(e as i64)).to_le_bytes());
-                            }
+                let result = tables.get(&0).and_then(|table| table.get_file(fd)).ok_or(Errno::EBADF)
+                    .and_then(|file| {
+                        let end = 16 + count.min(resp.len() - 16);
+                        let buffer = &mut resp[16..end];
+                        if op == OP_PREAD {
+                            let offset = u64::from_le_bytes(req[17..25].try_into().unwrap()) as usize;
+                            file.read_at(offset, buffer)
+                        } else {
+                            file.read(buffer)
                         }
-                    } else {
-                        resp[0..8].copy_from_slice(&(-(Errno::EBADF as i64)).to_le_bytes());
+                    });
+                match result {
+                    Ok(n) => resp[8..16].copy_from_slice(&(n as u64).to_le_bytes()),
+                    Err(e) => resp[..8].copy_from_slice(&(-(e as i64)).to_le_bytes()),
+                }
+            }
+            OP_RESOLVED_PATH => {
+                // [op][fd:u64][offset:u64]
+                if req.len() < 17 {
+                    resp[..8].copy_from_slice(&(-(Errno::EINVAL as i64)).to_le_bytes());
+                    return resp;
+                }
+                let fd = u64::from_le_bytes(req[1..9].try_into().unwrap()) as usize;
+                let offset = u64::from_le_bytes(req[9..17].try_into().unwrap()) as usize;
+                let tables = self.fd_tables.read();
+                if let Some(file) = tables.get(&0).and_then(|table| table.get_file(fd)) {
+                    let path = file.dentry.absolute_path.trim_start_matches('/');
+                    let bytes = core::iter::once(b'/').chain(path.bytes()).skip(offset);
+                    let mut written = 0;
+                    for (slot, byte) in resp[16..].iter_mut().zip(bytes) {
+                        *slot = byte;
+                        written += 1;
                     }
+                    resp[8..16].copy_from_slice(&(written as u64).to_le_bytes());
                 } else {
-                    resp[0..8].copy_from_slice(&(-(Errno::EBADF as i64)).to_le_bytes());
+                    resp[..8].copy_from_slice(&(-(Errno::EBADF as i64)).to_le_bytes());
                 }
             }
             OP_CLOSE => {
@@ -554,6 +583,7 @@ impl FsServer {
                         resp[24..28].copy_from_slice(&u32::from(stat.mode).to_le_bytes());
                         resp[28..32].copy_from_slice(&stat.nlink.to_le_bytes());
                         resp[32..36].copy_from_slice(&stat.blksize.to_le_bytes());
+                        resp[36..44].copy_from_slice(&stat.dev.to_le_bytes());
                     }
                     Err(e) => {
                         resp[0..8].copy_from_slice(&(-(e as i64)).to_le_bytes());
@@ -665,7 +695,7 @@ impl FsServer {
                 let path_bytes = &req[2..];
                 let old_path = core::str::from_utf8(
                     &path_bytes[..old_len.min(path_bytes.len())]).unwrap_or("");
-                let new_start = 2 + old_len;
+                let _new_start = 2 + old_len;
                 let new_path = core::str::from_utf8(
                     &path_bytes[old_len..]).unwrap_or("");
                 // trim nulls

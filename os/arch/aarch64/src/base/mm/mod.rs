@@ -27,7 +27,7 @@
 //! Each level contains 512 descriptors. The root table address is held in
 //! TTBR0_EL1 (user) or TTBR1_EL1 (kernel).
 
-use super::config::{PAGE_OFFSET, PAGE_SHIFT, PAGE_SIZE};
+use super::config::{PAGE_SHIFT, PAGE_SIZE};
 use core::fmt;
 use core::ptr;
 use spin::Mutex;
@@ -49,7 +49,7 @@ fn uart_puts(s: &str) {
     }
 }
 
-fn uart_puthex(mut v: u64) {
+fn uart_puthex(v: u64) {
     uart_puts("0x");
     if v == 0 {
         uart_putc(b'0');

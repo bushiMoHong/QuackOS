@@ -9,6 +9,11 @@ use linked_list_allocator::LockedHeap;
 
 use kernel::trap;
 
+#[path = "../../abi/bootinfo.rs"]
+mod bootinfo;
+#[path = "../../abi/elf.rs"]
+mod elf;
+
 pub mod arch;
 pub mod kernel;
 pub mod usr;

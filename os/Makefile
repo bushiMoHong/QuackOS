@@ -18,6 +18,8 @@ ARCH ?= arm
 # ---- liblinux user-space binary ----
 LIBLINUX_DIR  := liblinux
 IMG_FILE      ?= ../image-$(ARCH).img
+EXT_DISK      ?=
+export EXT_DISK
 
 # ---- Per-architecture configuration ----
 ifeq ($(ARCH),arm)
@@ -32,6 +34,10 @@ else ifeq ($(ARCH),rv)
   QEMU_ARGS     := -M virt -cpu max -m 512M -nographic \
                    -drive file=$(IMG_FILE),format=raw,if=none,id=drive0 \
                    -device virtio-blk-device,drive=drive0,bus=virtio-mmio-bus.0
+  ifneq ($(strip $(EXT_DISK)),)
+    QEMU_ARGS += -drive file="$$EXT_DISK",format=raw,if=none,id=drive1 \
+                 -device virtio-blk-device,drive=drive1,bus=virtio-mmio-bus.1
+  endif
 else ifeq ($(ARCH),la)
   TARGET_TRIPLE := loongarch64-unknown-none
   QEMU          := qemu-system-loongarch64
@@ -70,6 +76,9 @@ _build: $(LIBLINUX_ELF)
 # ---- Run ----
 .PHONY: run
 run: $(ARCH)
+ifneq ($(ARCH),rv)
+	@test -z "$$EXT_DISK" || { echo "EXT_DISK is supported only with ARCH=rv"; exit 1; }
+endif
 	$(QEMU) $(QEMU_ARGS) -kernel $(KERNEL_BIN)
 
 # ---- Clean ----

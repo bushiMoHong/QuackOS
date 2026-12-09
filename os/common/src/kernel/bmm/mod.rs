@@ -529,12 +529,12 @@ pub fn clone_user_range(
                 for l3_idx in 0..512usize {
                     let l3_bits = unsafe { read_pte_raw(l3_ppn, l3_idx) };
                     if l3_bits & 1 == 0 { continue; }
-                    if l3_bits & EL0_BIT == 0 { continue; } // not a user page
+                    let pte = PageTableEntry { bits: l3_bits };
+                    if !pte.is_user_mapping() { continue; }
 
                     let va = (l0_idx << 39) | (l1_idx << 30) | (l2_idx << 21) | (l3_idx << 12);
                     if va < start_va || va >= end_va { continue; }
 
-                    let pte = PageTableEntry { bits: l3_bits };
                     clone_page(dst, VirtPageNum::from(va >> 12), l3_bits & PA_MASK, pte.flags())?;
                 }
             }
@@ -558,7 +558,7 @@ pub fn clone_user_range(
         for (j, middle) in unsafe { root.ppn().get_pte_array() }.iter().enumerate() {
             if !middle.is_table() { continue; }
             for (k, leaf) in unsafe { middle.ppn().get_pte_array() }.iter().enumerate() {
-                if !leaf.is_block_or_page() || !leaf.is_user() { continue; }
+                if !leaf.is_block_or_page() || !leaf.is_user_mapping() { continue; }
                 let vpn = VirtPageNum::from((i << 18) | (j << 9) | k);
                 let va = VirtAddr::from(vpn).0;
                 if va < start_va || va >= end_va { continue; }
@@ -649,7 +649,7 @@ impl AsTable {
     }
 }
 
-pub static AS_TABLE: Mutex<AsTable> = Mutex::new(AsTable::new());
+static AS_TABLE: Mutex<AsTable> = Mutex::new(AsTable::new());
 
 /// Allocate a new address space with kernel identity mappings.
 pub fn create_address_space() -> Result<AddressSpaceId, MapError> {

@@ -8,6 +8,7 @@
 #
 # 架构选择 (arm | rv | la):
 #   make run ARCH=rv
+#   make run ARCH=rv EXT_DISK=img/sdcard-rv.img
 #   make run ARCH=la
 #   make arm / make rv / make la (仅编译)
 #
@@ -15,6 +16,8 @@
 #   ./update-bin.sh && make image && make run
 
 ARCH ?= arm
+EXT_DISK ?=
+export EXT_DISK
 
 IMG     = image-$(ARCH).img
 SIZE_MB = 128
@@ -67,7 +70,8 @@ image:
 
 .PHONY: run
 run:
-	$(MAKE) -C os run ARCH=$(ARCH)
+	@case "$$EXT_DISK" in ""|/*) ;; *) EXT_DISK="$(CURDIR)/$$EXT_DISK" ;; esac; \
+	$(MAKE) -C os run ARCH=$(ARCH) EXT_DISK="$$EXT_DISK"
 
 # ---------------------------------------------------------------------------
 # Mount helpers (for manual inspection)

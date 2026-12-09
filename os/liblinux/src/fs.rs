@@ -82,20 +82,32 @@ pub fn sys_read(_task: &mut TaskStruct, fd: usize, buf_ptr: usize, count: usize)
     }
 }
 
+/// pread64(fd, buf, count, offset) — syscall 67.
+pub fn sys_pread64(task: &TaskStruct, fd: usize, addr: usize, count: usize, offset: usize) -> u64 {
+    let Some(fid) = task.fd_table.get_fid(fd) else { return -errno::EBADF as u64; };
+    if offset > isize::MAX as usize {
+        return -errno::EINVAL as u64;
+    }
+    if count == 0 {
+        return 0;
+    }
+    if addr == 0 {
+        return -errno::EFAULT as u64;
+    }
+    let buf = unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, count.min(0x7fff_f000)) };
+    match ipc::fs_read_at(fid, buf, offset) {
+        Ok(n) => n as u64,
+        Err(err) => -err as u64,
+    }
+}
+
 /// openat(dirfd, path, flags, mode) — syscall 56 (openat is 56 on aarch64)
-pub fn sys_openat(task: &mut TaskStruct, _dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> u64 {
-    let mut path = [0u8; 256];
-    let len = unsafe {
-        let mut l = 0;
-        while l < 256 {
-            let b = *((path_ptr as *const u8).add(l));
-            if b == 0 { break; }
-            path[l] = b;
-            l += 1;
-        }
-        l
+pub fn sys_openat(task: &mut TaskStruct, dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> u64 {
+    let mut path = [0u8; ipc::FS_OPEN_PATH_MAX];
+    let path_str = match resolve_fs_path(task, dirfd as i32, path_ptr, &mut path) {
+        Ok(path) => path,
+        Err(e) => return -e as u64,
     };
-    let path_str = core::str::from_utf8(&path[..len]).unwrap_or("/");
 
     match ipc::fs_open(path_str) {
         Ok(fid) => {
@@ -644,83 +656,63 @@ pub fn sys_getdents64(task: &TaskStruct, fd: usize, buf_ptr: usize, count: usize
 }
 
 /// readlinkat(dfd, path, buf, bufsize) — syscall 78
-pub fn sys_readlinkat(_task: &TaskStruct, _dfd: usize, path_ptr: usize, buf_ptr: usize, bufsize: usize) -> u64 {
-    let mut path = [0u8; 256];
-    let len = unsafe {
-        let mut l = 0;
-        while l < 256 {
-            let b = *((path_ptr as *const u8).add(l));
-            if b == 0 { break; }
-            path[l] = b;
-            l += 1;
-        }
-        l
-    };
-    let path_str = core::str::from_utf8(&path[..len]).unwrap_or("");
-    let mut tmp = [0u8; 256];
-    match ipc::fs_readlink(path_str, &mut tmp) {
-        Ok(n) => {
-            let copy = n.min(bufsize);
-            if copy > 0 && buf_ptr != 0 {
-                unsafe { core::ptr::copy_nonoverlapping(tmp.as_ptr(), buf_ptr as *mut u8, copy); }
-            }
-            copy as u64
-        }
-        Err(e) => (-e as u64),
+pub fn sys_readlinkat(task: &TaskStruct, dfd: usize, path_ptr: usize, buf_ptr: usize, bufsize: usize) -> u64 {
+    if bufsize == 0 {
+        return -errno::EINVAL as u64;
     }
+    if buf_ptr == 0 {
+        return -errno::EFAULT as u64;
+    }
+    let mut path = [0u8; ipc::FS_OPEN_PATH_MAX];
+    let path = match resolve_fs_path(task, dfd as i32, path_ptr, &mut path) {
+        Ok(path) => path,
+        Err(err) => return -err as u64,
+    };
+
+    let mut target = [0u8; 256];
+    let link = if path == "/proc/self/exe" {
+        // glibc reads this link to expand $ORIGIN in DT_RUNPATH.
+        let info = unsafe { &*(BOOTINFO_ADDR as *const crate::bootinfo::BootInfo) };
+        let length = info.exec_path.iter().position(|&byte| byte == 0).unwrap_or(info.exec_path.len());
+        if length == 0 {
+            return -errno::ENOENT as u64;
+        }
+        &info.exec_path[..length]
+    } else {
+        match ipc::fs_readlink(path, &mut target) {
+            Ok(length) => &target[..length.min(target.len())],
+            Err(err) => return -err as u64,
+        }
+    };
+    let count = link.len().min(bufsize);
+    unsafe { core::ptr::copy_nonoverlapping(link.as_ptr(), buf_ptr as *mut u8, count); }
+    count as u64
 }
 
 /// newfstatat(dfd, path, statbuf, flags) — syscall 79
 /// Implemented as open + fstat + close directly via IPC.
 pub fn sys_newfstatat(task: &TaskStruct, dfd: usize, path_ptr: usize, statbuf_ptr: usize, flags: usize) -> u64 {
+    const AT_SYMLINK_NOFOLLOW: usize = 0x100;
     const AT_EMPTY_PATH: usize = 0x1000;
 
-    if flags & AT_EMPTY_PATH != 0 {
+    if flags & AT_EMPTY_PATH != 0
+        && (path_ptr == 0 || unsafe { (path_ptr as *const u8).read() } == 0)
+    {
         return sys_fstat_fd(task, dfd, statbuf_ptr);
     }
 
-    if path_ptr == 0 {
-        return -errno::EFAULT as u64;
-    }
-    let first = unsafe { (path_ptr as *const u8).read() };
-    if first == 0 {
-        return -errno::ENOENT as u64;
-    }
-
-    const AT_FDCWD: i32 = -100;
     let mut path = [0u8; ipc::FS_OPEN_PATH_MAX];
-    let mut len = 0;
-    if dfd as i32 == AT_FDCWD && first != b'/' {
-        let cwd = task.cwd.split(|&byte| byte == 0).next().unwrap_or_default();
-        len = cwd.len();
-        if len >= path.len() {
-            return -errno::ENAMETOOLONG as u64;
-        }
-        path[..len].copy_from_slice(cwd);
-        if !cwd.ends_with(b"/") {
-            path[len] = b'/';
-            len += 1;
-        }
-    }
-
-    let mut src = path_ptr as *const u8;
-    loop {
-        let byte = unsafe { src.read() };
-        if byte == 0 {
-            break;
-        }
-        if len == path.len() {
-            return -errno::ENAMETOOLONG as u64;
-        }
-        path[len] = byte;
-        len += 1;
-        src = unsafe { src.add(1) };
-    }
-    let Ok(path) = core::str::from_utf8(&path[..len]) else {
-        return -errno::EINVAL as u64;
+    let path = match resolve_fs_path(task, dfd as i32, path_ptr, &mut path) {
+        Ok(path) => path,
+        Err(e) => return -e as u64,
     };
 
-    match ipc::fs_open(path) {
+    let opened = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        ipc::fs_open_nofollow(path)
+    } else {
+        ipc::fs_open(path)
+    };
+    match opened {
         Ok(fid) => {
             let ret = write_file_stat(fid, statbuf_ptr);
             ipc::fs_close(fid).ok();
@@ -728,6 +720,52 @@ pub fn sys_newfstatat(task: &TaskStruct, dfd: usize, path_ptr: usize, statbuf_pt
         }
         Err(e) => -e as u64,
     }
+}
+
+pub(crate) const AT_FDCWD: i32 = -100;
+
+/// Join paths relative to the process cwd before sending them to the FsServer.
+pub(crate) fn resolve_fs_path<'a>(
+    task: &TaskStruct,
+    dfd: i32,
+    path_ptr: usize,
+    path: &'a mut [u8; ipc::FS_OPEN_PATH_MAX],
+) -> Result<&'a str, isize> {
+    if path_ptr == 0 {
+        return Err(errno::EFAULT);
+    }
+    let mut src = path_ptr as *const u8;
+    let first = unsafe { src.read() };
+    if first == 0 {
+        return Err(errno::ENOENT);
+    }
+
+    let mut len = 0;
+    if dfd == AT_FDCWD && first != b'/' {
+        let cwd = task.cwd.split(|&byte| byte == 0).next().unwrap_or_default();
+        len = cwd.len();
+        if len >= path.len() {
+            return Err(errno::ENAMETOOLONG);
+        }
+        path[..len].copy_from_slice(cwd);
+        if !cwd.ends_with(b"/") {
+            path[len] = b'/';
+            len += 1;
+        }
+    }
+    loop {
+        let byte = unsafe { src.read() };
+        if byte == 0 {
+            break;
+        }
+        if len == path.len() {
+            return Err(errno::ENAMETOOLONG);
+        }
+        path[len] = byte;
+        len += 1;
+        src = unsafe { src.add(1) };
+    }
+    core::str::from_utf8(&path[..len]).map_err(|_| errno::EINVAL)
 }
 
 fn write_file_stat(fid: u64, statbuf: usize) -> u64 {
@@ -738,6 +776,7 @@ fn write_file_stat(fid: u64, statbuf: usize) -> u64 {
     // Linux asm-generic stat is shared by AArch64 and RV64.
     unsafe {
         core::ptr::write_bytes(statbuf as *mut u8, 0, 128);
+        *(statbuf as *mut u64) = stat.dev;
         *((statbuf + 8) as *mut u64) = stat.ino;
         *((statbuf + 16) as *mut u32) = stat.mode;
         *((statbuf + 20) as *mut u32) = stat.nlink;

@@ -31,6 +31,9 @@ use super::{free_page, VirtAddr, VirtPageNum};
 use super::{alloc_page, PhysAddr, PhysPageNum};
 use super::pte;
 
+// Software bit for a user-owned leaf with hardware user access disabled.
+const PTE_PROT_NONE: usize = 1 << 55;
+
 /// 一个物理页正好 4096 字节。
 /// 包含一个 usize 的 count，一个 Option<PhysPageNum> 的 next，
 /// 剩下的空间全部用来存 PhysPageNum (8 字节)。
@@ -175,6 +178,9 @@ impl PageTableEntry {
                 desc |= pte::AP_EL0_RO_EL1_RO; // 0b11: EL0 RO
             } else {
                 desc |= pte::AP_EL1_RW_EL0_NO; // 0b00: EL0 no access
+                if !flags.contains(PTEFlags::X) {
+                    desc |= PTE_PROT_NONE;
+                }
             }
             desc |= pte::NG; // Non-global (process-specific)
         } else {
@@ -216,6 +222,9 @@ impl PageTableEntry {
 
     /// Return the logical flags decoded from the hardware descriptor.
     pub fn flags(&self) -> PTEFlags {
+        if self.contains(PTE_PROT_NONE) {
+            return PTEFlags { bits: PTEFlags::V | PTEFlags::U };
+        }
         let mut f = PTEFlags::empty();
         if self.is_valid() { f.insert(PTEFlags::V); }
         // Decode AP field (correct encoding: AP[1]=EL0 access, AP[2]=RO)
@@ -270,6 +279,10 @@ impl PageTableEntry {
 
     pub fn executable(&self) -> bool {
         !self.contains(pte::PXN) // Privileged execute never is clear
+    }
+
+    pub fn is_user_mapping(&self) -> bool {
+        self.is_user() || self.contains(PTE_PROT_NONE)
     }
 
     pub fn is_user(&self) -> bool {
@@ -393,7 +406,7 @@ impl PageTable {
                     for l3_idx in 0..512usize {
                         let l3_bits = l3_table[l3_idx];
                         if l3_bits & 1 == 0 { continue; }
-                        if l3_bits & EL0_BIT == 0 { continue; }
+                        if l3_bits & (EL0_BIT | PTE_PROT_NONE) == 0 { continue; }
                         free_page(l3_bits & PA_MASK);
                     }
                 }

@@ -125,176 +125,139 @@ pub fn sys_clone(task: &mut TaskStruct, flags: usize, child_sp: usize,
 /// Replaces the current process image with a new ELF loaded from `path`.
 /// Reads the ELF via IPC, then calls the kernel's sys_exec to perform the
 /// address-space replacement.
-pub fn sys_execve(task: &TaskStruct, path_ptr: usize, argv_ptr: usize, _envp_ptr: usize) -> u64 {
-    let mut path = [0u8; 256];
-    let len = unsafe {
-        let mut l = 0;
-        while l < 256 {
-            let b = *((path_ptr as *const u8).add(l));
-            if b == 0 { break; }
-            path[l] = b;
-            l += 1;
-        }
-        l
-    };
-    let path_str = core::str::from_utf8(&path[..len]).unwrap_or("/");
-    if path_str.is_empty() {
-        return (-crate::errno::ENOENT as u64);
+pub fn sys_execve(task: &TaskStruct, path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> u64 {
+    match exec_program(task, path_ptr, argv_ptr, envp_ptr) {
+        Ok(()) => 0,
+        Err(e) => -e as u64,
     }
+}
 
-    let page_size = 4096;
+fn exec_program(task: &TaskStruct, path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> Result<(), isize> {
+    use crate::{bootinfo::BootInfo, elf, errno, fs, ipc};
 
-    // Open the file
-    let fid = match crate::ipc::fs_open(path_str) {
-        Ok(f) => f,
-        Err(e) => return (-e as u64),
-    };
-
-    // Get file size
-    let file_size = match crate::ipc::fs_fstat(fid) {
-        Ok(stat) => stat.size as usize,
-        Err(e) => {
-            crate::ipc::fs_close(fid).ok();
-            return (-e as u64);
-        }
-    };
-    if file_size == 0 || file_size > 16 * 1024 * 1024 {
-        crate::ipc::fs_close(fid).ok();
-        return (-crate::errno::ENOEXEC as u64);
-    }
-
-    // Map pages for the ELF buffer + one extra for BootInfo
-    let buf_addr = task.mmap_base;
-    let buf_size = (file_size + page_size - 1) & !(page_size - 1);
-    let total_size = buf_size + page_size; // extra page for BootInfo
-    unsafe {
-        for va in (buf_addr..buf_addr + total_size).step_by(page_size) {
-            let ret = crate::native::map_page(va, 1 | 2);
-            if ret < 0 {
-                let mut c = buf_addr;
-                while c < va {
-                    crate::native::unmap_page(c);
-                    c += page_size;
-                }
-                crate::ipc::fs_close(fid).ok();
-                return (-crate::errno::ENOMEM as u64);
-            }
-        }
-    }
-
-    // Read the entire ELF — loop since IPC payload is limited
-    let mut total = 0usize;
-    while total < file_size {
-        let buf_slice = unsafe {
-            core::slice::from_raw_parts_mut((buf_addr + total) as *mut u8, file_size - total)
-        };
-        match crate::ipc::fs_read(fid, buf_slice) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(e) => {
-                crate::ipc::fs_close(fid).ok();
-                for va in (buf_addr..buf_addr + total_size).step_by(page_size) {
-                    unsafe { crate::native::unmap_page(va); }
-                }
-                return (-e as u64);
-            }
-        }
-    }
-    crate::ipc::fs_close(fid).ok();
-
-    // Parse ELF header
-    let elf_slice = unsafe { core::slice::from_raw_parts(buf_addr as *const u8, total) };
-    let (entry, brk, phdr_addr, phent, phnum) = match xmas_elf::ElfFile::new(elf_slice) {
-        Ok(elf) => {
-            let entry = elf.header.pt2.entry_point() as usize;
-            let mut data_end = 0usize;
-            let mut first_load_va = 0usize;
-            for ph in elf.program_iter() {
-                if ph.get_type() == Ok(xmas_elf::program::Type::Load) {
-                    let vaddr = ph.virtual_addr() as usize;
-                    let memsz = ph.mem_size() as usize;
-                    if first_load_va == 0 { first_load_va = vaddr; }
-                    let seg_end = vaddr + memsz;
-                    if seg_end > data_end { data_end = seg_end; }
-                }
-            }
-            let brk = (data_end + page_size - 1) & !(page_size - 1);
-            let phdr = first_load_va + elf.header.pt2.ph_offset() as usize;
-            let phent = elf.header.pt2.ph_entry_size();
-            let phnum = elf.header.pt2.ph_count();
-            (entry, brk, phdr, phent, phnum)
-        }
-        Err(_) => {
-            for va in (buf_addr..buf_addr + total_size).step_by(page_size) {
-                unsafe { crate::native::unmap_page(va); }
-            }
-            return (-crate::errno::ENOEXEC as u64);
-        }
-    };
-
-    // Write BootInfo to the extra page after the ELF buffer
-    #[repr(C)]
-    struct BootInfo {
-        program_entry: u64,
-        stack_top: u64,
-        brk: u64,
-        phdr_addr: u64,
-        phent_size: u64,
-        phnum: u64,
-        argc: u64,
-        argv_buf: [u8; 2048],
-        cwd: [u8; 256],
-    }
     #[cfg(target_arch = "aarch64")]
-    let stack_top = 0x7FFF_FFF1_0000usize;
+    let stack_top = 0x7FFF_FFF1_0000;
     #[cfg(target_arch = "riscv64")]
-    let stack_top = 0x7FFF_F000usize; // 2GB 用户空间顶部
-    let bootinfo_addr = buf_addr + buf_size;
+    let stack_top = 0x7FFF_F000;
 
-    // Collect argv into the bootinfo buffer (null-separated strings)
-    let mut argc: u64 = 0;
-    let mut argv_buf = [0u8; 2048];
-    let mut buf_wp = 0usize;
-    if argv_ptr != 0 {
+    let mut path = [0u8; ipc::FS_OPEN_PATH_MAX];
+    let path = fs::resolve_fs_path(task, fs::AT_FDCWD, path_ptr, &mut path)?;
+    let mut info = BootInfo::new(stack_top);
+    info.exec_path[..path.len()].copy_from_slice(path.as_bytes());
+    info.cwd = task.cwd;
+    info.argc = copy_exec_strings(argv_ptr, &mut info.argv_buf)?.0 as u64;
+    info.env_size = copy_exec_strings(envp_ptr, &mut info.env)?.1;
+
+    let mut resolved = [0u8; 256];
+    let program = ExecImage::read(path, task.mmap_base, Some(&mut resolved[..255]))?;
+    if resolved[0] != 0 {
+        info.exec_path = resolved;
+    }
+    let elf = elf::parse_elf(program.bytes()).map_err(|_| errno::ENOEXEC)?;
+    let interpreter = match elf::interpreter_path(&elf).map_err(|_| errno::ENOEXEC)? {
+        Some(path) => Some(ExecImage::read(path, program.base + program.mapped_size, None)?),
+        None => None,
+    };
+    let (interp_ptr, interp_len) = interpreter.as_ref().map_or((0, 0), |im| (im.base, im.size));
+
+    let ret = unsafe {
+        native::exec(program.base, program.size, stack_top, &info as *const BootInfo as usize,
+                     interp_ptr, interp_len)
+    };
+    if ret < 0 { Err(-ret) } else { Ok(()) }
+}
+
+/// Copy a bounded Linux argv or envp vector as consecutive NUL-terminated strings.
+fn copy_exec_strings(vector: usize, out: &mut [u8]) -> Result<(usize, usize), isize> {
+    if vector == 0 {
+        return Ok((0, 0));
+    }
+    let mut used = 0;
+    for index in 0..=128 {
+        let string = unsafe { (vector as *const *const u8).add(index).read() };
+        if string.is_null() {
+            return Ok((index, used));
+        }
+        if index == 128 {
+            break;
+        }
+        let mut length = 0;
         loop {
-            let arg_ptr = unsafe { core::ptr::read_volatile((argv_ptr as *const usize).add(argc as usize)) } as *const u8;
-            if arg_ptr.is_null() { break; }
-            // Copy this argument string into argv_buf
-            let mut pos = 0usize;
-            while pos < 256 && buf_wp < argv_buf.len() - 1 {
-                let b = unsafe { *arg_ptr.add(pos) };
-                argv_buf[buf_wp] = b;
-                buf_wp += 1;
-                pos += 1;
-                if b == 0 { break; }
+            let slot = out.get_mut(used).ok_or(crate::errno::E2BIG)?;
+            let byte = unsafe { string.add(length).read() };
+            *slot = byte;
+            used += 1;
+            length += 1;
+            if byte == 0 {
+                break;
             }
-            argc += 1;
-            if argc >= 128 || buf_wp >= argv_buf.len() - 1 { break; }
         }
     }
+    Err(crate::errno::E2BIG)
+}
 
-    unsafe {
-        core::ptr::write_volatile(bootinfo_addr as *mut BootInfo, BootInfo {
-            program_entry: entry as u64,
-            stack_top: stack_top as u64,
-            brk: brk as u64,
-            phdr_addr: phdr_addr as u64,
-            phent_size: phent as u64,
-            phnum: phnum as u64,
-            argc,
-            argv_buf,
-            cwd: task.cwd,
-        });
+struct ExecImage {
+    base: usize,
+    size: usize,
+    mapped_size: usize,
+}
+
+impl ExecImage {
+    fn read(path: &str, base: usize, resolved: Option<&mut [u8]>) -> Result<Self, isize> {
+        use crate::{errno, ipc};
+
+        if path.len() > ipc::FS_OPEN_PATH_MAX {
+            return Err(errno::ENAMETOOLONG);
+        }
+        let fid = ipc::fs_open(path)?;
+        if let Some(out) = resolved {
+            if ipc::fs_resolved_path(fid, out).is_err() {
+                out.fill(0);
+            }
+        }
+        let result = Self::read_open_file(fid, base);
+        ipc::fs_close(fid).ok();
+        result
     }
 
-    // Call native exec — on success this never returns
-    let ret = unsafe { crate::native::exec(buf_addr, total, stack_top, bootinfo_addr) };
-
-    // If exec returns, it failed — clean up
-    for va in (buf_addr..buf_addr + total_size).step_by(page_size) {
-        unsafe { crate::native::unmap_page(va); }
+    fn read_open_file(fid: u64, base: usize) -> Result<Self, isize> {
+        use crate::{errno, ipc};
+        const PAGE_SIZE: usize = 4096;
+        let size = ipc::fs_fstat(fid)?.size as usize;
+        if size == 0 || size > 16 * 1024 * 1024 {
+            return Err(errno::ENOEXEC);
+        }
+        let mut image = Self { base, size, mapped_size: 0 };
+        for offset in (0..size).step_by(PAGE_SIZE) {
+            let ret = unsafe { native::map_new_page(base + offset, 3, false) };
+            if ret < 0 {
+                return Err(-ret);
+            }
+            image.mapped_size += PAGE_SIZE;
+        }
+        let data = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, size) };
+        let mut copied = 0;
+        while copied < size {
+            let count = ipc::fs_read(fid, &mut data[copied..])?;
+            if count == 0 {
+                return Err(errno::ENOEXEC);
+            }
+            copied += count;
+        }
+        Ok(image)
     }
-    if ret < 0 { ret as u64 } else { 0 }
+
+    fn bytes(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.base as *const u8, self.size) }
+    }
+}
+
+impl Drop for ExecImage {
+    fn drop(&mut self) {
+        for offset in (0..self.mapped_size).step_by(4096) {
+            unsafe { native::unmap_page(self.base + offset); }
+        }
+    }
 }
 
 /// wait4(pid, wstatus, options, rusage) — syscall 260

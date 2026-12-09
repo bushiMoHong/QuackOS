@@ -83,6 +83,7 @@ QEMU virt 上，QuackOS 能挂载 ext4，启动静态链接的 RV64 bash，并�
 
 ## 当前边界
 
-- 本轮验证覆盖静态链接 Linux ELF。动态链接器、线程与信号语义仍待验证。
+- RV64 和 AArch64 在 QEMU 上验证了 glibc 的 PIE、非 PIE 和 `dlopen`。RV64 也验证了外接盘中 musl 测试程序的 `snprintf` 和 `dlopen`。运行时库由来宾镜像提供。
+- 文件 `mmap` 支持预读的 `MAP_PRIVATE` 映射。musl 的多线程 TLS 测试仍会卡住，线程与信号兼容性仍待完善。
 - `CLOCK_REALTIME` 当前使用系统运行时间。`getrandom` 在请求非零字节时返回 `ENOSYS`，`AT_RANDOM` 仍使用既有的固定启动字节。
 - 内核堆仍为 8 MiB。RV64 镜像使用 strip 后的 bash，约 1.89 MB。`sudo` 保留既有的 64 KiB ELF 缓冲上限。

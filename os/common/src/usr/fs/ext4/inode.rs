@@ -716,80 +716,8 @@ pub struct Ext4Inode {
 
 impl Drop for Ext4Inode {
     fn drop(&mut self) {
-        let mut inner = self.inner.write();
-        // Write inline data back to disk
-        if inner.inode_on_disk.has_inline_data() {
-            if let Some(inline_page) = self.address_space.lock().get_page_cache(0) {
-                let inline_page_guard = inline_page.lock();
-                let inline_data: &[u8; EXT4_MAX_INLINE_DATA] = inline_page_guard.get_ref(0);
-                inner.inode_on_disk.block[0..inline_data.len()].copy_from_slice(inline_data);
-            } else {
-                log::error!("[Ext4Inode::drop] inline data not found in page cache");
-            }
-        }
-        // Flush dirty page cache pages to disk for extent-tree-based inodes.
-        // Without this, data written via write() / write_extent_tree() (e.g.
-        // directory entries added by add_entry) is lost when the inode is
-        // evicted from memory, because the page cache has no other writeback
-        // mechanism.
-        if !inner.inode_on_disk.has_inline_data() && inner.inode_on_disk.use_extent_tree() {
-            let block_size = self.ext4_fs.upgrade()
-                .map(|fs| fs.block_size())
-                .unwrap_or(FS_BLOCK_SIZE);
-            let fs_blocks_per_page = PAGE_SIZE / block_size;
-            // Snapshot dirty pages under the address_space lock, then release
-            // it before doing extent lookups (which may acquire inner locks).
-            let dirty_pages: Vec<(usize, Arc<Mutex<Page>>)> = {
-                let address_space = self.address_space.lock();
-                address_space.i_pages().iter()
-                    .filter(|(_, page)| page.lock().dirty)
-                    .map(|(idx, page)| (*idx, page.clone()))
-                    .collect()
-            };
-            let inode_size = inner.inode_on_disk.get_size() as usize;
-            for (page_index, page_arc) in &dirty_pages {
-                let page = page_arc.lock();
-                if !page.dirty {
-                    continue;
-                }
-                let logical_block = *page_index as u32 * fs_blocks_per_page as u32;
-                if let Some(extent) = inner.inode_on_disk.lookup_extent(
-                    logical_block,
-                    self.block_device.clone(),
-                    block_size,
-                ) {
-                    let fs_block_id = extent.physical_start_block()
-                        + logical_block as usize - extent.logical_block as usize;
-                    // Only write up to the inode's actual size — never
-                    // overflow into adjacent blocks that belong to other
-                    // files or filesystem metadata.
-                    let page_start = *page_index * PAGE_SIZE;
-                    let bytes_to_write = if inode_size > page_start {
-                        (inode_size - page_start).min(PAGE_SIZE)
-                    } else {
-                        0
-                    };
-                    if bytes_to_write > 0 {
-                        self.block_device.write(
-                            fs_block_id * block_size,
-                            &page.data[..bytes_to_write],
-                        );
-                    }
-                } else {
-                    log::error!(
-                        "[Ext4Inode::drop] no extent for dirty page {} (logical block {})",
-                        page_index, logical_block
-                    );
-                }
-            }
-        }
-        // Write inode back to disk
-        write_inode_on_disk(
-            &self,
-            &inner.inode_on_disk,
-            self.inode_num,
-            self.block_device.clone(),
-        );
+        self.writeback();
+        let inner = self.inner.read();
         // If nlinks is 0, deallocate blocks
         if inner.inode_on_disk.get_nlinks() == 0 {
             log::warn!("[Ext4Inode::drop] nlinks is 0, dealloc blocks");
@@ -1382,6 +1310,9 @@ impl Ext4Inode {
     }
 
     pub fn write(&self, offset: usize, buf: &[u8]) -> usize {
+        if !self.inner.read().inode_on_disk.has_inline_data() {
+            return self.write_extent_tree(offset, buf);
+        }
         let wbuf_len = buf.len();
 
         if offset + wbuf_len <= 60 {
@@ -1442,6 +1373,9 @@ impl Ext4Inode {
     }
 
     pub fn write_direct(&self, offset: usize, buf: &[u8]) -> usize {
+        if !self.inner.read().inode_on_disk.has_inline_data() {
+            return self.write_extent_tree_direct(offset, buf);
+        }
         let wbuf_len = buf.len();
 
         if offset + wbuf_len <= 60 {
@@ -1811,18 +1745,75 @@ impl Ext4Inode {
         Err(Errno::ENOSYS)
     }
 
-    pub fn fsync(&self) -> SyscallRet {
-        log::info!("[Ext4Inode::fsync] Syncing inode {}", self.inode_num);
-        write_inode(self, self.inode_num, self.block_device.clone());
-        // TODO: sync page caches back to block device
+    fn writeback(&self) {
         let address_space = self.address_space.lock();
-        let i_pages = address_space.i_pages();
-        for (page_index, page) in i_pages.iter() {
-            // TODO: write dirty pages back to disk
-            // Need to track fs_block_id mapping for each page
-            let _ = page_index;
-            let _ = page;
+        let mut inner = self.inner.write();
+        let inode = &mut inner.inode_on_disk;
+        // Write inline data back to disk
+        if inode.has_inline_data() {
+            if let Some(inline_page) = address_space.get_page_cache(0) {
+                let inline_page_guard = inline_page.lock();
+                let inline_data: &[u8; EXT4_MAX_INLINE_DATA] = inline_page_guard.get_ref(0);
+                inode.block[0..inline_data.len()].copy_from_slice(inline_data);
+            } else {
+                log::error!("[Ext4Inode::writeback] inline data not found in page cache");
+            }
         }
+        // Flush dirty extent-backed pages before writing the inode metadata.
+        if !inode.has_inline_data() && inode.use_extent_tree() {
+            let block_size = self.ext4_fs.upgrade()
+                .map(|fs| fs.block_size())
+                .unwrap_or(FS_BLOCK_SIZE);
+            let fs_blocks_per_page = PAGE_SIZE / block_size;
+            let inode_size = inode.get_size() as usize;
+            for (page_index, page_arc) in address_space.i_pages() {
+                let mut page = page_arc.lock();
+                if !page.dirty {
+                    continue;
+                }
+                let logical_block = *page_index as u32 * fs_blocks_per_page as u32;
+                if let Some(extent) = inode.lookup_extent(
+                    logical_block,
+                    self.block_device.clone(),
+                    block_size,
+                ) {
+                    let fs_block_id = extent.physical_start_block()
+                        + logical_block as usize - extent.logical_block as usize;
+                    // Only write up to the inode's actual size — never
+                    // overflow into adjacent blocks that belong to other
+                    // files or filesystem metadata.
+                    let page_start = *page_index * PAGE_SIZE;
+                    let bytes_to_write = if inode_size > page_start {
+                        (inode_size - page_start).min(PAGE_SIZE)
+                    } else {
+                        0
+                    };
+                    if bytes_to_write > 0 {
+                        self.block_device.write(
+                            fs_block_id * block_size,
+                            &page.data[..bytes_to_write],
+                        );
+                        page.dirty = false;
+                    }
+                } else {
+                    log::error!(
+                        "[Ext4Inode::writeback] no extent for dirty page {} (logical block {})",
+                        page_index, logical_block
+                    );
+                }
+            }
+        }
+        // Write inode back to disk
+        write_inode_on_disk(
+            self,
+            inode,
+            self.inode_num,
+            self.block_device.clone(),
+        );
+    }
+
+    pub fn fsync(&self) -> SyscallRet {
+        self.writeback();
         Ok(0)
     }
 }
@@ -1839,8 +1830,12 @@ impl Ext4Inode {
     /// dirent[0..tail_offset]).  Must be called after modifying directory
     /// contents and before writing the block back.
     fn set_dirblock_csum(&self, buf: &mut [u8]) {
+        let fs = self.ext4_fs.upgrade().unwrap();
+        if fs.super_block.feature_ro_compat & 0x400 == 0 {
+            return;
+        }
         let tail_off = buf.len() - 12;
-        let seed = self.ext4_fs.upgrade().unwrap().super_block.checksum_seed;
+        let seed = fs.super_block.checksum_seed;
         let generation = self.inner.read().inode_on_disk.generation;
         let inum_le = (self.inode_num as u32).to_le_bytes();
         let gen_le = generation.to_le_bytes();
@@ -1870,6 +1865,7 @@ impl Ext4Inode {
             .expect("Ext4Inode::set_dentry failed");
         self.set_dirblock_csum(&mut buf);
         self.write(0, &buf);
+        self.writeback();
     }
 
     pub fn add_entry(&self, dentry: Arc<Dentry>, inode_num: u32, file_type: u8) {
@@ -1917,6 +1913,7 @@ impl Ext4Inode {
                 self.write(old_dir_size, &buf);
             }
         }
+        self.writeback();
     }
 
     pub fn delete_entry(&self, name: &str, inode_num: u32) -> Result<(), Errno> {
@@ -1933,7 +1930,7 @@ impl Ext4Inode {
         dir_content.delete_entry(name, inode_num)?;
         self.set_dirblock_csum(&mut buf);
         self.write(0, &buf);
-        Ok(())
+        self.fsync().map(|_| ())
     }
 
     pub fn insert_extent(

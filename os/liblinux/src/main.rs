@@ -10,6 +10,10 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../abi/bootinfo.rs"]
+mod bootinfo;
+#[path = "../../abi/elf.rs"]
+mod elf;
 mod errno;
 mod fd_table;
 mod fs;
@@ -25,6 +29,7 @@ mod syscall;
 mod task;
 mod time;
 
+use bootinfo::BootInfo;
 use core::arch::asm;
 use core::panic::PanicInfo;
 use task::TaskStruct;
@@ -38,19 +43,6 @@ use task::TaskStruct;
 const BOOTINFO_ADDR: usize = 0x22b000;
 #[cfg(target_arch = "riscv64")]
 const BOOTINFO_ADDR: usize = 0x20_0000_0000;
-
-#[repr(C)]
-struct BootInfo {
-    program_entry: u64,
-    stack_top:    u64,
-    brk:          u64,
-    phdr_addr:    u64,
-    phent_size:   u64,
-    phnum:        u64,
-    argc:         u64,
-    argv_buf:     [u8; 2048],
-    cwd:          [u8; 256],
-}
 
 // ---------------------------------------------------------------------------
 // Per-process state
@@ -111,6 +103,72 @@ fn linux_syscall_handler() {
     unsafe { native::linux_syscall_done(ret as usize); }
 }
 
+/// Copy the initial strings above argc, argv, envp and the auxiliary vector.
+unsafe fn build_initial_stack(sp: usize, info: &BootInfo) {
+    let mut string_sp = sp + 2 * 4096;
+    let mut slot = (sp as *mut usize).add(1);
+    let argc = info.argc.min(128) as usize;
+    for arg in info.argv_buf.split(|&byte| byte == 0).take(argc) {
+        slot.write(push_stack_string(&mut string_sp, arg));
+        slot = slot.add(1);
+    }
+    slot.write(0);
+    slot = slot.add(1);
+    (sp as *mut usize).write(argc);
+
+    let env_size = info.env_size.min(info.env.len());
+    if env_size > 0 {
+        for env in info.env[..env_size - 1].split(|&byte| byte == 0).take(128) {
+            slot.write(push_stack_string(&mut string_sp, env));
+            slot = slot.add(1);
+        }
+    }
+    slot.write(0);
+    slot = slot.add(1);
+
+    let path_len = info.exec_path.iter().position(|&byte| byte == 0).unwrap_or(info.exec_path.len());
+    let execfn = push_stack_string(&mut string_sp, &info.exec_path[..path_len]);
+    // Startup bytes for libc's stack canary.
+    let random_bytes = [
+        0x7f, 0x3a, 0x91, 0x4e, 0x56, 0xb8, 0x2c, 0x0d,
+        0xe1, 0xf5, 0x48, 0x37, 0xaa, 0x9b, 0x6c, 0x12,
+    ];
+    string_sp -= random_bytes.len();
+    core::ptr::copy_nonoverlapping(random_bytes.as_ptr(), string_sp as *mut u8, random_bytes.len());
+
+    let auxv = [
+        (3, info.phdr_addr),         // AT_PHDR
+        (4, info.phent_size),        // AT_PHENT
+        (5, info.phnum),             // AT_PHNUM
+        (6, 4096),                  // AT_PAGESZ
+        (7, info.interpreter_base), // AT_BASE
+        (9, info.program_entry),    // AT_ENTRY
+        (11, 1000),                 // AT_UID
+        (12, 1000),                 // AT_EUID
+        (13, 1000),                 // AT_GID
+        (14, 1000),                 // AT_EGID
+        (16, 0),                    // AT_HWCAP
+        (17, 100),                  // AT_CLKTCK
+        (23, 0),                    // AT_SECURE
+        (25, string_sp as u64),     // AT_RANDOM
+        (31, execfn as u64),        // AT_EXECFN
+        (0, 0),                     // AT_NULL
+    ];
+    for (key, value) in auxv {
+        slot.write(key);
+        slot.add(1).write(value as usize);
+        slot = slot.add(2);
+    }
+}
+
+unsafe fn push_stack_string(sp: &mut usize, bytes: &[u8]) -> usize {
+    *sp -= bytes.len() + 1;
+    let dst = *sp as *mut u8;
+    core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+    dst.add(bytes.len()).write(0);
+    *sp
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -123,7 +181,7 @@ pub extern "C" fn _start() -> ! {
     unsafe { native::register_linux_handler(handler_pc, save_area_ptr); }
 
     // 2. Read BootInfo (written by the kernel at a fixed address).
-    let bootinfo = unsafe { core::ptr::read_volatile(BOOTINFO_ADDR as *const BootInfo) };
+    let bootinfo = unsafe { &*(BOOTINFO_ADDR as *const BootInfo) };
 
     // 3. Initialise per-process state.
     unsafe { TASK = Some(TaskStruct::new(bootinfo.brk as usize)); }
@@ -134,170 +192,17 @@ pub extern "C" fn _start() -> ! {
             task.cwd = [0u8; 256];
             task.cwd[..cwd_len.min(255)].copy_from_slice(&bootinfo.cwd[..cwd_len.min(255)]);
         }
-        // Write CWD back to BootInfo page so native (qlibc) programs
-        // can read it from the user-space VA.  The kernel may have
-        // written via a different VA/cache mapping, so we re-write
-        // here to ensure the data is visible through this VA.
-        let cwd_end = task.cwd.iter().position(|&b| b == 0).unwrap_or(0);
-        if cwd_end > 0 {
-            let dst = (BOOTINFO_ADDR + 2104) as *mut u8;
-            unsafe {
-                for i in 0..cwd_end {
-                    core::ptr::write_volatile(dst.add(i), task.cwd[i]);
-                }
-                core::ptr::write_volatile(dst.add(cwd_end), 0u8);
-            }
-        }
     }
 
-    // 4. Build PWD environment variable from the restored CWD.
-    //    bash uses PWD directly for \W prompt expansion, so it must
-    //    match the actual current working directory.
-    let mut pwd_buf = [0u8; 264];
-    let pwd_len;
-    {
-        let task = unsafe { TASK.as_ref().unwrap() };
-        let cwd_end = task.cwd.iter().position(|&b| b == 0).unwrap_or(0);
-        pwd_buf[0] = b'P'; pwd_buf[1] = b'W'; pwd_buf[2] = b'D'; pwd_buf[3] = b'=';
-        if cwd_end > 0 {
-            let copy = cwd_end.min(256);
-            pwd_buf[4..4 + copy].copy_from_slice(&task.cwd[..copy]);
-            pwd_len = 4 + copy;
-        } else {
-            pwd_buf[4] = b'/';
-            pwd_len = 5;
-        }
-    }
-
-    // 5. Set up the Linux program's initial stack, then jump to it.
-    //
-    // Linux process entry convention for AArch64 and RV64:
-    //   sp → argc (8 bytes)
-    //        argv[0..argc], NULL  (8 bytes each)
-    //        envp[0..N], NULL     (8 bytes each)
-    //        auxv[0..N], AT_NULL  (16 bytes each)
-    //        (16-byte aligned)
-    //
-    // Keep two pages of startup data below liblinux's own bootstrap stack.
-    let entry = bootinfo.program_entry as usize;
+    let entry = if bootinfo.interpreter_entry != 0 {
+        bootinfo.interpreter_entry
+    } else {
+        bootinfo.program_entry
+    } as usize;
     let sp = bootinfo.stack_top as usize - 4 * 4096;
 
-    // Helper constants
-    const AT_PHDR: u64   = 3;
-    const AT_PHENT: u64  = 4;
-    const AT_PHNUM: u64  = 5;
-    const AT_PAGESZ: u64 = 6;
-    const AT_ENTRY: u64  = 9;
-    const AT_HWCAP: u64  = 16;
-    const AT_CLKTCK: u64 = 17;
-    const AT_RANDOM: u64 = 25;
-    const AT_NULL: u64   = 0;
-
-    unsafe {
-        let p = sp as *mut u64;
-        // Write argv strings backwards from near the top of the page.
-        let mut wp = sp + 2 * 4096;
-        let mut argv_ptrs = [0usize; 128];
-        let mut arg_idx = 0usize;
-
-        // Decode null-separated strings from BootInfo.argv_buf
-        let mut buf_pos = 0usize;
-        while buf_pos < bootinfo.argv_buf.len() && arg_idx < argv_ptrs.len().min(bootinfo.argc as usize) {
-            while buf_pos < bootinfo.argv_buf.len() && bootinfo.argv_buf[buf_pos] == 0 {
-                buf_pos += 1;
-            }
-            if buf_pos >= bootinfo.argv_buf.len() { break; }
-            let start = buf_pos;
-            while buf_pos < bootinfo.argv_buf.len() && bootinfo.argv_buf[buf_pos] != 0 {
-                buf_pos += 1;
-            }
-            let slen = buf_pos - start;
-            if slen == 0 { break; }
-
-            let alloc = ((slen + 1) + 7) & !7;
-            wp -= alloc;
-            let s_va = wp;
-            core::ptr::copy_nonoverlapping(
-                bootinfo.argv_buf[start..start + slen].as_ptr(),
-                s_va as *mut u8, slen);
-            core::ptr::write_volatile((s_va + slen) as *mut u8, 0u8);
-            argv_ptrs[arg_idx] = s_va;
-            arg_idx += 1;
-            buf_pos += 1;
-        }
-
-        // Write env strings backwards from near the top of the page.
-        // Use $PWD variable expansion instead of \W escape.
-        // bash's promptvars option (on by default) expands $PWD
-        // via expand_prompt_string() after decode_prompt_string().
-        let ps1_str = b"PS1=$PWD \\$ ";
-        let home_str = b"HOME=/";
-        let ps1_alloc = ((ps1_str.len() + 1) + 7) & !7;
-        let home_alloc = ((home_str.len() + 1) + 7) & !7;
-        wp -= home_alloc;
-        let home_va = wp;
-        core::ptr::copy_nonoverlapping(home_str.as_ptr(), home_va as *mut u8, home_str.len());
-        core::ptr::write_volatile((home_va + home_str.len()) as *mut u8, 0u8);
-        wp -= ps1_alloc;
-        let ps1_va = wp;
-        core::ptr::copy_nonoverlapping(ps1_str.as_ptr(), ps1_va as *mut u8, ps1_str.len());
-        core::ptr::write_volatile((ps1_va + ps1_str.len()) as *mut u8, 0u8);
-        // PWD
-        let pwd_alloc = ((pwd_len + 1) + 7) & !7;
-        wp -= pwd_alloc;
-        let pwd_va = wp;
-        core::ptr::copy_nonoverlapping(pwd_buf.as_ptr(), pwd_va as *mut u8, pwd_len);
-        core::ptr::write_volatile((pwd_va + pwd_len) as *mut u8, 0u8);
-
-        // Stack layout (bottom-up from p):
-        //   [argc] [argv...] [NULL] [PS1] [PWD] [HOME] [NULL] [auxv...]
-        p.write_volatile(arg_idx as u64);
-        let a = p.add(1);
-        for i in 0..arg_idx {
-            a.add(i).write_volatile(argv_ptrs[i] as u64);
-        }
-        a.add(arg_idx).write_volatile(0);                // argv terminator
-        a.add(arg_idx + 1).write_volatile(ps1_va as u64);  // PS1
-        a.add(arg_idx + 2).write_volatile(pwd_va as u64);  // PWD
-        a.add(arg_idx + 3).write_volatile(home_va as u64); // HOME
-        a.add(arg_idx + 4).write_volatile(0);              // envp terminator
-        let auxv = a.add(arg_idx + 5);
-        unsafe { auxv.add(0).write_volatile(AT_PHDR); }
-        unsafe { auxv.add(1).write_volatile(bootinfo.phdr_addr); }
-        unsafe { auxv.add(2).write_volatile(AT_PHENT); }
-        unsafe { auxv.add(3).write_volatile(bootinfo.phent_size); }
-        unsafe { auxv.add(4).write_volatile(AT_PHNUM); }
-        unsafe { auxv.add(5).write_volatile(bootinfo.phnum); }
-        unsafe { auxv.add(6).write_volatile(AT_PAGESZ); }
-        unsafe { auxv.add(7).write_volatile(4096); }
-        unsafe { auxv.add(8).write_volatile(AT_ENTRY); }
-        unsafe { auxv.add(9).write_volatile(bootinfo.program_entry); }
-        // AT_HWCAP — CPU feature flags (0 = safe fallback)
-        unsafe { auxv.add(10).write_volatile(AT_HWCAP); }
-        unsafe { auxv.add(11).write_volatile(0); }
-        // AT_CLKTCK — clock ticks per second
-        unsafe { auxv.add(12).write_volatile(AT_CLKTCK); }
-        unsafe { auxv.add(13).write_volatile(100); }
-        // AT_RANDOM — 16 random bytes for stack canary / arc4random
-        wp -= 16;
-        unsafe { auxv.add(14).write_volatile(AT_RANDOM); }
-        unsafe { auxv.add(15).write_volatile(wp as u64); }
-        // AT_NULL terminator
-        unsafe { auxv.add(16).write_volatile(AT_NULL); }
-        unsafe { auxv.add(17).write_volatile(0); }
-
-        // Startup bytes referenced by AT_RANDOM.
-        let random_bytes: [u8; 16] = [
-            0x7f, 0x3a, 0x91, 0x4e, 0x56, 0xb8, 0x2c, 0x0d,
-            0xe1, 0xf5, 0x48, 0x37, 0xaa, 0x9b, 0x6c, 0x12,
-        ];
-        core::ptr::copy_nonoverlapping(random_bytes.as_ptr(), wp as *mut u8, 16);
-
-        #[cfg(target_arch = "aarch64")]
-        asm!("dsb ishst");
-        #[cfg(target_arch = "riscv64")]
-        asm!("fence");
-    }
+    // Keep the initial Linux stack below liblinux's bootstrap stack.
+    unsafe { build_initial_stack(sp, bootinfo); }
 
     // Enter the Linux program with the register state execve() guarantees:
     // all GPRs zeroed.  glibc's _start treats x0 as rtld_fini and registers

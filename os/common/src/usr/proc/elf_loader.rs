@@ -14,10 +14,12 @@
 
 use crate::arch::base::config::PAGE_SIZE;
 use crate::arch::base::mm::page_table::PageTable;
-use crate::arch::base::mm::{alloc_page, alloc_pages_contig, free_page, PhysPageNum, VirtPageNum};
+use crate::arch::base::mm::{alloc_page, free_page, PhysPageNum, VirtPageNum};
 use core::ptr::write_volatile;
 use xmas_elf::program::Type;
-use xmas_elf::ElfFile;
+use xmas_elf::header::Type as ElfType;
+
+use crate::bootinfo::BootInfo;
 
 use crate::kernel::bmm::{is_user_address, MapFlags};
 use crate::kernel::sche;
@@ -77,12 +79,14 @@ fn map_user_page(
     paddr: usize,
     flags: MapFlags,
 ) -> Result<(), &'static str> {
-    let result = if is_user_address(vaddr) {
-        let vpn = VirtPageNum::from(vaddr >> 12);
+    let vpn = VirtPageNum::from(vaddr >> 12);
+    let result = if !is_user_address(vaddr) {
+        Err("User page outside address space")
+    } else if pt.find_pte(vpn).is_some_and(|pte| pte.is_valid()) {
+        Err("User page already mapped")
+    } else {
         let ppn = PhysPageNum::from(paddr >> 12);
         pt.map(vpn, ppn, flags.to_pte_flags()).map_err(|_| "Cannot map user page")
-    } else {
-        Err("User page outside address space")
     };
     if result.is_err() {
         free_page(paddr);
@@ -104,6 +108,7 @@ fn map_user_pages_anon(
     }
     for va in (vaddr_start..end).step_by(PAGE_SIZE) {
         let pa = alloc_page().ok_or("OOM mapping anonymous user page")?;
+        unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE); }
         map_user_page(pt, va, pa, flags)?;
     }
     Ok(())
@@ -209,248 +214,178 @@ pub struct LoadedElf {
 ///
 /// Returns the entry point and suggested `brk`.
 pub fn load_elf_bytes(pt: &mut PageTable, elf_bytes: &[u8]) -> Result<LoadedElf, &'static str> {
-    // use crate::print_uart;
-    // use crate::print_uart_hex;
-
-    let elf = ElfFile::new(elf_bytes).map_err(|_| "Invalid ELF magic")?;
-    let entry = elf.header.pt2.entry_point() as usize;
-    if !is_user_address(entry) {
-        return Err("ELF entry outside user address space");
+    let elf = crate::elf::parse_elf(elf_bytes)?;
+    if crate::elf::interpreter_path(&elf)?.is_some() {
+        return Err("ELF requires an interpreter");
     }
+    load_elf(pt, &elf, 0, true)
+}
 
-    // ── Phase 1: collect segment page ranges ──────────────────────────
-    const MAX_SEGMENTS: usize = 8;
-    let mut seg_starts: [usize; MAX_SEGMENTS] = [0; MAX_SEGMENTS];
-    let mut seg_ends:   [usize; MAX_SEGMENTS] = [0; MAX_SEGMENTS];
-    let mut seg_fileszs: [usize; MAX_SEGMENTS] = [0; MAX_SEGMENTS];
-    let mut seg_offsets: [usize; MAX_SEGMENTS] = [0; MAX_SEGMENTS];
-    let mut seg_vaddrs:  [usize; MAX_SEGMENTS] = [0; MAX_SEGMENTS];
-    let mut seg_mapfs:   [MapFlags; MAX_SEGMENTS] = [MapFlags::empty(); MAX_SEGMENTS];
-    let mut nsegs: usize = 0;
+impl LoadedElf {
+    pub(crate) fn set_bootinfo(&self, info: &mut BootInfo) {
+        info.program_entry = self.entry as u64;
+        info.brk = self.brk as u64;
+        info.phdr_addr = self.phdr_addr as u64;
+        info.phent_size = self.phent_size as u64;
+        info.phnum = self.phnum as u64;
+    }
+}
 
-    let mut data_end: usize = 0;
-    let mut tls_memsz: usize = 0;
+pub(crate) fn load_exec_elf(
+    pt: &mut PageTable,
+    elf: &xmas_elf::ElfFile<'_>,
+    bootinfo: &mut BootInfo,
+    interpreter: bool,
+) -> Result<(), &'static str> {
+    const PIE_BASE: usize = 0x2000_0000;
+    const INTERPRETER_BASE: usize = 0x6000_0000;
 
-    for ph in elf.program_iter() {
-        let ph_type = ph.get_type().unwrap_or(Type::Null);
-
-        // Track PT_TLS size for brk guard pages
-        if ph_type == Type::Tls {
-            tls_memsz = ph.mem_size() as usize;
-            // print_uart("[load_elf] PT_TLS memsz=");
-            // print_uart_hex(tls_memsz as u64);
-            // print_uart("\n");
-            continue;
+    let pie = elf.header.pt2.type_().as_type() == ElfType::SharedObject;
+    let needs_interp = crate::elf::interpreter_path(elf)?.is_some();
+    if interpreter && (!pie || needs_interp) {
+        return Err("Invalid dynamic interpreter");
+    }
+    let base = if interpreter {
+        INTERPRETER_BASE
+    } else if pie {
+        PIE_BASE
+    } else {
+        0
+    };
+    let loaded = load_elf(pt, elf, base, !needs_interp && !interpreter)?;
+    if interpreter {
+        bootinfo.interpreter_base = base as u64;
+        bootinfo.interpreter_entry = loaded.entry as u64;
+    } else {
+        if needs_interp && loaded.phdr_addr == 0 {
+            return Err("Dynamic executable must map its program headers");
         }
+        loaded.set_bootinfo(bootinfo);
+    }
+    Ok(())
+}
 
-        if ph_type != Type::Load {
-            continue;
-        }
+fn load_elf(
+    pt: &mut PageTable,
+    elf: &xmas_elf::ElfFile<'_>,
+    base: usize,
+    static_startup: bool,
+) -> Result<LoadedElf, &'static str> {
+    let header = elf.header.pt2;
+    let entry = base.checked_add(header.entry_point() as usize)
+        .filter(|&entry| is_user_address(entry))
+        .ok_or("ELF entry outside user address space")?;
+    let phoff = header.ph_offset() as usize;
+    let phent_size = header.ph_entry_size();
+    let phnum = header.ph_count();
+    let phend = phoff + usize::from(phent_size) * usize::from(phnum);
+    let mut phdr_addr = 0;
+    let mut data_end = 0;
+    let mut last_page_end = 0;
+    let mut executable_entry = false;
 
-        let vaddr  = ph.virtual_addr() as usize;
-        let memsz  = ph.mem_size() as usize;
+    let mut segments: alloc::vec::Vec<_> = elf.program_iter()
+        .filter(|ph| ph.get_type() == Ok(Type::Load) && ph.mem_size() != 0)
+        .collect();
+    segments.sort_unstable_by_key(|ph| ph.virtual_addr());
+
+    for ph in segments {
+        let vaddr = base.checked_add(ph.virtual_addr() as usize)
+            .ok_or("ELF segment address overflow")?;
+        let memsz = ph.mem_size() as usize;
         let filesz = ph.file_size() as usize;
         let offset = ph.offset() as usize;
-        let mapf   = elf_flags_to_mapf(ph.flags());
-
         let seg_end = vaddr.checked_add(memsz).ok_or("ELF segment address overflow")?;
-        if filesz > memsz || !is_user_address(vaddr) || !is_user_address(seg_end.saturating_sub(1)) {
-            return Err("Invalid ELF segment range");
+        let file_end = offset.checked_add(filesz).ok_or("ELF segment offset overflow")?;
+        let align = ph.align() as usize;
+        if filesz > memsz || file_end > elf.input.len()
+            || !is_user_address(vaddr) || !is_user_address(seg_end - 1)
+            || (align > 1 && (!align.is_power_of_two() || vaddr % align != offset % align))
+            || vaddr % PAGE_SIZE != offset % PAGE_SIZE
+        {
+            return Err("Invalid ELF segment");
         }
-        if seg_end > data_end {
-            data_end = seg_end;
+        data_end = data_end.max(seg_end);
+        executable_entry |= ph.flags().is_execute() && (vaddr..seg_end).contains(&entry);
+        if offset <= phoff && phend <= file_end {
+            phdr_addr = vaddr + phoff - offset;
         }
 
         let start_page = page_align_down(vaddr);
-        let end_page   = page_align_up(seg_end);
-
-        // print_uart("[load_elf] PT_LOAD va=");
-        // print_uart_hex(vaddr as u64);
-        // print_uart(" memsz=");
-        // print_uart_hex(memsz as u64);
-        // print_uart(" filesz=");
-        // print_uart_hex(filesz as u64);
-        // print_uart(" pages=[");
-        // print_uart_hex(start_page as u64);
-        // print_uart(",");
-        // print_uart_hex(end_page as u64);
-        // print_uart(") flags=");
-        // let w = mapf.contains(MapFlags::WRITE);
-        // let x = mapf.contains(MapFlags::EXEC);
-        // if x && w { print_uart("RWX"); }
-        // else if x  { print_uart("R-X"); }
-        // else if w  { print_uart("RW-"); }
-        // else       { print_uart("R--"); }
-        // print_uart("\n");
-
-        if nsegs < MAX_SEGMENTS {
-            seg_starts[nsegs]  = start_page;
-            seg_ends[nsegs]    = end_page;
-            seg_fileszs[nsegs] = filesz;
-            seg_offsets[nsegs] = offset;
-            seg_vaddrs[nsegs]  = vaddr;
-            seg_mapfs[nsegs]   = mapf;
-            nsegs += 1;
+        let end_page = page_align_up(seg_end);
+        // Preserve the static libc startup layout, including its alignment gaps.
+        if static_startup && last_page_end != 0 && start_page > last_page_end {
+            let flags = MapFlags(MapFlags::READ | MapFlags::WRITE | MapFlags::USER);
+            let count = (start_page - last_page_end) / PAGE_SIZE;
+            map_user_pages_anon(pt, last_page_end, count, flags)?;
         }
-    }
-
-    // ── Phase 2: sort segments by start_page (bubble sort, small n) ──
-    for i in 0..nsegs {
-        for j in i+1..nsegs {
-            if seg_starts[i] > seg_starts[j] {
-                seg_starts.swap(i, j);
-                seg_ends.swap(i, j);
-                seg_fileszs.swap(i, j);
-                seg_offsets.swap(i, j);
-                seg_vaddrs.swap(i, j);
-                let tmp = seg_mapfs[i];
-                seg_mapfs[i] = seg_mapfs[j];
-                seg_mapfs[j] = tmp;
-            }
-        }
-    }
-
-    // ── Phase 3: map segments, filling gaps with anon zero pages ─────
-    let anon_flags = MapFlags(MapFlags::READ | MapFlags::WRITE | MapFlags::USER);
-    let mut last_end: usize = 0;
-
-    for i in 0..nsegs {
-        let start_page = seg_starts[i];
-        let end_page   = seg_ends[i];
-
-        // Fill gap between previous segment and this one
-        if last_end > 0 && start_page > last_end {
-            // print_uart("[load_elf] gap fill [");
-            // print_uart_hex(last_end as u64);
-            // print_uart(",");
-            // print_uart_hex(start_page as u64);
-            // print_uart(") ");
-            // print_uart_hex(((start_page - last_end) >> 12) as u64);
-            // print_uart(" pages\n");
-
-            for page_va in (last_end..start_page).step_by(PAGE_SIZE) {
-                let pa = alloc_page().ok_or("OOM filling segment gap")?;
+        let flags = if static_startup {
+            elf_flags_to_mapf(ph.flags())
+        } else {
+            let mut flags = MapFlags(MapFlags::USER);
+            if ph.flags().is_read() { flags.0 |= MapFlags::READ; }
+            if ph.flags().is_write() { flags.0 |= MapFlags::WRITE; }
+            if ph.flags().is_execute() { flags.0 |= MapFlags::EXEC; }
+            flags
+        };
+        for va in (start_page..end_page).step_by(PAGE_SIZE) {
+            let vpn = VirtPageNum::from(va >> 12);
+            let pa = if va < last_page_end {
+                let page = pt.find_pte(vpn).filter(|pte| pte.is_valid())
+                    .ok_or("Invalid overlapping ELF segment")?;
+                let pa = page.ppn().0 << 12;
+                let mut permissions = page.flags();
+                permissions.insert(flags.to_pte_flags().bits);
+                pt.remap(vpn, permissions);
+                pa
+            } else {
+                let pa = alloc_page().ok_or("OOM loading ELF segment")?;
                 unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE); }
-                map_user_page(pt, page_va, pa, anon_flags)?;
+                map_user_page(pt, va, pa, flags)?;
+                pa
+            };
+            copy_segment_data(pa, va, vaddr, filesz, offset, elf.input);
+            zero_bss(pa, va, vaddr + filesz, seg_end);
+        }
+        last_page_end = last_page_end.max(end_page);
+    }
+    if !executable_entry {
+        return Err("ELF entry is outside an executable segment");
+    }
+
+    let brk = page_align_up(data_end);
+    if static_startup {
+        // Preserve the TLS image of statically linked musl programs.
+        let mut tls_memsz = 0;
+        for ph in elf.program_iter().filter(|ph| ph.get_type() == Ok(Type::Tls)) {
+            tls_memsz = tls_memsz.max(ph.mem_size() as usize);
+            let va = base.checked_add(ph.virtual_addr() as usize).ok_or("ELF TLS address overflow")?;
+            let size = ph.file_size() as usize;
+            let end = va.checked_add(size).ok_or("ELF TLS address overflow")?;
+            let offset = ph.offset() as usize;
+            if size == 0 {
+                continue;
+            }
+            if !is_user_address(va) || !is_user_address(end - 1)
+                || !offset.checked_add(size).is_some_and(|end| end <= elf.input.len())
+            {
+                return Err("Invalid ELF TLS segment");
+            }
+            for page_va in (page_align_down(va)..page_align_up(end)).step_by(PAGE_SIZE) {
+                let vpn = VirtPageNum::from(page_va >> 12);
+                if let Some(pte) = pt.find_pte(vpn).filter(|pte| pte.is_valid()) {
+                    copy_segment_data(pte.ppn().0 << 12, page_va, va, size, offset, elf.input);
+                }
             }
         }
-
-        // Map this segment's pages
-        let filesz = seg_fileszs[i];
-        let offset = seg_offsets[i];
-        let vaddr  = seg_vaddrs[i];
-        let mapf   = seg_mapfs[i];
-
-        for page_va in (start_page..end_page).step_by(PAGE_SIZE) {
-            let pa = alloc_page().ok_or("OOM loading ELF segment")?;
-            copy_segment_data(pa, page_va, vaddr, filesz, offset, elf_bytes);
-            // Zero BSS portion: bytes from (vaddr + filesz) to (vaddr + memsz).
-            // seg_ends[i] is page_align_up(vaddr + memsz), which is safe to
-            // pass as the upper bound — at most one partial page is over-zeroed.
-            zero_bss(pa, page_va, vaddr + filesz, seg_ends[i]);
-            map_user_page(pt, page_va, pa, mapf)?;
-        }
-
-        last_end = end_page;
+        let flags = MapFlags(MapFlags::READ | MapFlags::WRITE | MapFlags::USER);
+        let pages = if tls_memsz > 0 {
+            tls_memsz.checked_add(0x200).ok_or("ELF TLS size overflow")?.div_ceil(PAGE_SIZE)
+        } else {
+            4
+        };
+        map_user_pages_anon(pt, brk, pages, flags)?;
     }
-
-    // ── Phase 3.5: load PT_TLS initial image data ──────────────────────
-    // The PT_LOAD loop above may load code bytes at the PT_TLS vaddr when
-    // the linker places builtin_tls inside a PT_LOAD segment.  We must
-    // overwrite that range with the correct TLS initialisation image from
-    // the ELF file so musl's __init_tls can find the right template.
-    //
-    // We only copy `filesz` bytes (the initialised TLS data) and
-    // deliberately skip the BSS portion — zero_bss would clear bytes all
-    // the way to `memsz`, potentially overwriting adjacent code (e.g.
-    // mark_dead_jobs_as_notified in bash) that shares the same pages.
-    // The BSS TLS variables will be zeroed naturally when musl copies the
-    // template to brk (Phase 4 maps those pages zeroed).
-    for ph in elf.program_iter() {
-        if ph.get_type() != Ok(Type::Tls) {
-            continue;
-        }
-        let tls_vaddr  = ph.virtual_addr() as usize;
-        let tls_filesz = ph.file_size() as usize;
-        let tls_memsz_pht = ph.mem_size() as usize;
-        let tls_offset = ph.offset() as usize;
-
-        if tls_filesz == 0 || tls_memsz_pht == 0 {
-            continue;
-        }
-        let tls_end = tls_vaddr.checked_add(tls_filesz).ok_or("ELF TLS address overflow")?;
-        if !is_user_address(tls_vaddr) || !is_user_address(tls_end - 1) {
-            return Err("ELF TLS outside user address space");
-        }
-        data_end = data_end.max(tls_end);
-        if tls_memsz_pht > tls_memsz {
-            tls_memsz = tls_memsz_pht;
-        }
-
-        // Only write the initialised portion, do NOT zero BSS here —
-        // that would clobber code sharing the same pages.
-        let copy_len = tls_filesz.min(elf_bytes.len().saturating_sub(tls_offset));
-        if copy_len == 0 {
-            continue;
-        }
-
-        let start_page = page_align_down(tls_vaddr);
-        let end_page   = page_align_up(tls_vaddr + copy_len);
-
-        for page_va in (start_page..end_page).step_by(PAGE_SIZE) {
-            let vpn = VirtPageNum::from(page_va >> 12);
-            let pa = match pt.find_pte(vpn) {
-                Some(pte) if pte.is_valid() => pte.ppn().0 << 12,
-                _ => continue, // page not mapped — shouldn't happen for static PIE
-            };
-            copy_segment_data(pa, page_va, tls_vaddr, copy_len, tls_offset, elf_bytes);
-        }
-    }
-
-    // ── Phase 4: map pages at brk for musl's main-thread TLS area ──────
-    // musl __init_tls copies the TLS initialisation image to the region
-    // starting at brk.  The area must be large enough for:
-    //   struct pthread (~0x200 bytes) + PT_TLS.memsz
-    // We map this eagerly because the kernel has no demand-paging fallback
-    // for page faults in the brk region.
-    let brk = page_align_up(data_end);
-    let brk_pages = if tls_memsz > 0 {
-        // Round up: (pthread overhead + TLS) in pages, minimum 1
-        (0x200 + tls_memsz + PAGE_SIZE - 1) / PAGE_SIZE
-    } else {
-        4 // generous default when PT_TLS is absent
-    };
-
-    if brk >= last_end {
-        let brk_start = page_align_down(brk);
-        // print_uart("[load_elf] brk area [");
-        // print_uart_hex(brk_start as u64);
-        // print_uart(",");
-        // print_uart_hex((brk_start + brk_pages * PAGE_SIZE) as u64);
-        // print_uart(") tls_memsz=");
-        // print_uart_hex(tls_memsz as u64);
-        // print_uart(" pages=");
-        // print_uart_hex(brk_pages as u64);
-        // print_uart("\n");
-
-        map_user_pages_anon(pt, brk_start, brk_pages, anon_flags)?;
-    }
-
-    // Compute PHDR virtual address (first PT_LOAD vaddr + ph_offset)
-    let mut first_load_vaddr: usize = 0;
-    for ph in elf.program_iter() {
-        if ph.get_type() == Ok(Type::Load) {
-            first_load_vaddr = ph.virtual_addr() as usize;
-            break;
-        }
-    }
-    let phdr_addr = first_load_vaddr + elf.header.pt2.ph_offset() as usize;
-    let phent_size = elf.header.pt2.ph_entry_size();
-    let phnum = elf.header.pt2.ph_count();
-    let brk = page_align_up(data_end);
-    // print_uart("[load_elf] brk=");
-    // print_uart_hex(brk as u64);
-    // print_uart("\n");
     Ok(LoadedElf { entry, brk, phdr_addr, phent_size, phnum })
 }
 
@@ -613,7 +548,7 @@ pub fn spawn_process(
     // ------------------------------------------------------------------
     // 2. Parse ELF and compute region boundaries
     // ------------------------------------------------------------------
-    let elf = ElfFile::new(&elf_data).map_err(|_| "Invalid ELF format")?;
+    let elf = crate::elf::parse_elf(&elf_data)?;
     let entry = elf.header.pt2.entry_point() as usize;
 
     let mut code_start = usize::MAX;

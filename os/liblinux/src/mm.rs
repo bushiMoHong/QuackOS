@@ -17,96 +17,121 @@ pub fn sys_brk(task: &mut TaskStruct, new_brk: usize) -> u64 {
     }
 }
 
-/// mmap(addr, length, prot, flags, fd, offset) — syscall 222
-///
-/// Supports anonymous private mappings (MAP_ANONYMOUS | MAP_PRIVATE).
-/// Uses a simple bump allocator for virtual addresses.
-pub fn sys_mmap(task: &mut TaskStruct, addr: usize, length: usize, prot: usize,
-                flags: usize, _fd: usize, _off: usize) -> u64 {
-    // Linux mmap flags
+/// mmap(addr, length, prot, flags, fd, offset) — syscall 222.
+/// Private file mappings are populated eagerly over FsServer IPC.
+pub fn sys_mmap(
+    task: &mut TaskStruct, addr: usize, length: usize, prot: usize,
+    flags: usize, fd: usize, offset: usize,
+) -> u64 {
+    match mmap(task, addr, length, prot, flags, fd, offset) {
+        Ok(addr) => addr as u64,
+        Err(err) => -err as u64,
+    }
+}
+
+const PAGE_SIZE: usize = 4096;
+
+fn mmap(
+    task: &mut TaskStruct, addr: usize, length: usize, prot: usize,
+    flags: usize, fd: usize, offset: usize,
+) -> Result<usize, isize> {
+    const MAP_PRIVATE: usize = 0x02;
+    const MAP_FIXED: usize = 0x10;
     const MAP_ANONYMOUS: usize = 0x20;
-    const MAP_PRIVATE:   usize = 0x02;
-    const MAP_FIXED:     usize = 0x10;
+    const MAP_FIXED_NOREPLACE: usize = 0x100000;
 
-    // Only support anonymous private mappings for now
-    if flags & MAP_ANONYMOUS == 0 {
-        return (-errno::ENOSYS as u64);
+    let len = length.checked_next_multiple_of(PAGE_SIZE).ok_or(errno::EINVAL)?;
+    let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+    let replace = flags & MAP_FIXED != 0 && flags & MAP_FIXED_NOREPLACE == 0;
+    let start = if fixed { addr } else { task.mmap_base };
+    let end = start.checked_add(len).ok_or(errno::EINVAL)?;
+    if len == 0 || prot & !7 != 0 || start == 0 || start % PAGE_SIZE != 0 {
+        return Err(errno::EINVAL);
     }
-
-    let page_size = 4096;
-    let Some(len) = length.checked_next_multiple_of(page_size) else {
-        return -errno::EINVAL as u64;
-    };
-
-    let map_addr = if flags & MAP_FIXED != 0 && addr != 0 {
-        addr
-    } else if addr != 0 {
-        // Hint — but our bump allocator ignores hints
-        task.mmap_base
-    } else {
-        task.mmap_base
-    };
-
-    if len == 0 || map_addr.checked_add(len).is_none() {
-        return -errno::EINVAL as u64;
-    }
-
-    // Allocate and map pages
-    let mut va = map_addr;
-    for _ in (0..len).step_by(page_size) {
-        let ret = unsafe { native::map_page(va, prot) };
-        if ret < 0 {
-            // Cleanup already-mapped pages on failure
-            let mut cleanup_va = map_addr;
-            while cleanup_va < va {
-                unsafe { native::unmap_page(cleanup_va); }
-                cleanup_va += page_size;
-            }
-            return ret as u64;
+    let backing = if flags & MAP_ANONYMOUS == 0 {
+        if flags & 0x0f != MAP_PRIVATE {
+            return Err(errno::ENOSYS);
         }
-        va += page_size;
+        if offset % PAGE_SIZE != 0 || offset.checked_add(len).is_none_or(|end| end > isize::MAX as usize) {
+            return Err(errno::EINVAL);
+        }
+        let fid = task.fd_table.get_fid(fd).ok_or(errno::EBADF)?;
+        let stat = crate::ipc::fs_fstat(fid)?;
+        if stat.mode & 0o170000 != 0o100000 {
+            return Err(errno::ENODEV);
+        }
+        let bytes = (stat.size as usize).saturating_sub(offset).min(len);
+        Some((fid, bytes))
+    } else {
+        None
+    };
+    let setup_prot = if backing.is_some() { 3 } else { prot };
+    for va in (start..end).step_by(PAGE_SIZE) {
+        let ret = unsafe { native::map_new_page(va, setup_prot, replace) };
+        if ret < 0 {
+            unmap_range(start, va);
+            return Err(-ret);
+        }
     }
+    if let Some((fid, bytes)) = backing {
+        let buf = unsafe { core::slice::from_raw_parts_mut(start as *mut u8, bytes) };
+        let result = crate::ipc::fs_read_at(fid, buf, offset).and_then(|copied| {
+            if copied != bytes {
+                return Err(errno::EIO);
+            }
+            protect_range(start, end, prot)
+        });
+        if let Err(err) = result {
+            unmap_range(start, end);
+            return Err(err);
+        }
+    }
+    if !fixed || (start <= task.mmap_base && task.mmap_base < end) {
+        task.mmap_base = end;
+    }
+    Ok(start)
+}
 
-    // Update mmap_base for next allocation
-    task.mmap_base = va;
+fn unmap_range(start: usize, end: usize) {
+    for va in (start..end).step_by(PAGE_SIZE) {
+        unsafe { native::unmap_page(va); }
+    }
+}
 
-    map_addr as u64
+fn protect_range(start: usize, end: usize, prot: usize) -> Result<(), isize> {
+    for va in (start..end).step_by(PAGE_SIZE) {
+        let ret = unsafe { native::mprotect_page(va, prot) };
+        if ret < 0 {
+            return Err(-ret);
+        }
+    }
+    Ok(())
 }
 
 /// munmap(addr, length) — syscall 215
-pub fn sys_munmap(_task: &mut TaskStruct, addr: usize, length: usize) -> u64 {
-    if addr == 0 || length == 0 {
-        return 0;
+pub fn sys_munmap(_task: &mut TaskStruct, addr: usize, len: usize) -> u64 {
+    let Some(end) = addr.checked_add(len).and_then(|end| end.checked_next_multiple_of(PAGE_SIZE)) else {
+        return -errno::EINVAL as u64;
+    };
+    if addr % PAGE_SIZE != 0 || len == 0 {
+        return -errno::EINVAL as u64;
     }
-    let page_size = 4096;
-    let aligned_addr = addr & !(page_size - 1);
-    let len = ((addr + length + page_size - 1) & !(page_size - 1)) - aligned_addr;
-
-    for va in (aligned_addr..aligned_addr + len).step_by(page_size) {
-        unsafe { native::unmap_page(va); }
-    }
+    unmap_range(addr, end);
     0
 }
 
 /// mprotect(addr, len, prot) — syscall 226
-///
-/// Changes page permissions for the given address range.
-/// prot bits: 1=READ, 2=WRITE, 4=EXEC (same as native syscall convention).
 pub fn sys_mprotect(_task: &mut TaskStruct, addr: usize, len: usize, prot: usize) -> u64 {
-    if addr == 0 || len == 0 {
-        return 0; // nothing to do
+    let Some(end) = addr.checked_add(len).and_then(|end| end.checked_next_multiple_of(PAGE_SIZE)) else {
+        return -errno::EINVAL as u64;
+    };
+    if addr % PAGE_SIZE != 0 || prot & !7 != 0 {
+        return -errno::EINVAL as u64;
     }
-    let page_size = 4096;
-    let start = addr & !(page_size - 1);
-    let end = (addr + len + page_size - 1) & !(page_size - 1);
-    // Map prot bits: Linux PROT_READ=1, PROT_WRITE=2, PROT_EXEC=4 → same as native
-    for va in (start..end).step_by(page_size) {
-        let ret = unsafe { native::mprotect_page(va, prot) };
-        if ret < 0 {
-            return (-errno::ENOMEM as u64);
-        }
+    match protect_range(addr, end, prot) {
+        Ok(()) => 0,
+        Err(err) => -err as u64,
     }
-    0
 }
 
 /// madvise(addr, len, advice) — syscall 233

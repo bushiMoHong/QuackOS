@@ -7,6 +7,9 @@ use core::fmt::{self, Debug, Formatter};
 use super::{alloc_page, free_page, PhysAddr, PhysPageNum, VirtAddr, VirtPageNum, PAGE_SHIFT};
 use super::pte;
 
+// Software bit for a user-owned leaf with hardware user access disabled.
+const PTE_PROT_NONE: usize = 1 << 8;
+
 const TRACKER_CAPACITY: usize = 509;
 
 // ---------------------------------------------------------------------------
@@ -107,7 +110,13 @@ impl PageTableEntry {
         let mut bits: usize = (ppn.0 << 10) | pte::V | pte::R;
         if flags.contains(PTEFlags::W) { bits |= pte::W; }
         if flags.contains(PTEFlags::X) { bits |= pte::X; }
-        if flags.contains(PTEFlags::U) { bits |= pte::U; }
+        if flags.contains(PTEFlags::U) {
+            if flags.contains(PTEFlags::R | PTEFlags::W | PTEFlags::X) {
+                bits |= pte::U;
+            } else {
+                bits |= PTE_PROT_NONE;
+            }
+        }
         if flags.contains(PTEFlags::G) { bits |= pte::G; }
         // 不做硬件 A/D 跟踪，直接置位，避免首次访问缺页。
         bits |= pte::A | pte::D;
@@ -129,6 +138,9 @@ impl PageTableEntry {
 
     /// 从硬件 PTE 解码出逻辑 flags。
     pub fn flags(&self) -> PTEFlags {
+        if self.contains(PTE_PROT_NONE) {
+            return PTEFlags { bits: PTEFlags::V | PTEFlags::U };
+        }
         let mut f = PTEFlags::empty();
         if self.is_valid() { f.insert(PTEFlags::V); }
         if self.readable() { f.insert(PTEFlags::R); }
@@ -170,6 +182,10 @@ impl PageTableEntry {
 
     pub fn executable(&self) -> bool {
         self.is_valid() && self.bits & pte::X != 0
+    }
+
+    pub fn is_user_mapping(&self) -> bool {
+        self.is_user() || self.contains(PTE_PROT_NONE)
     }
 
     pub fn is_user(&self) -> bool {
@@ -255,7 +271,7 @@ impl PageTable {
                 for l0_idx in 0..512usize {
                     let l0_bits = l0_table[l0_idx];
                     if l0_bits & pte::V == 0 || l0_bits & (pte::R | pte::W | pte::X) == 0 { continue; }
-                    if l0_bits & pte::U == 0 { continue; }
+                    if l0_bits & (pte::U | PTE_PROT_NONE) == 0 { continue; }
                     free_page((l0_bits >> 10) << PAGE_SHIFT);
                 }
             }

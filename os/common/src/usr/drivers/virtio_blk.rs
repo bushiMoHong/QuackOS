@@ -10,7 +10,6 @@ use virtio_drivers::{
 };
 use core::ptr::NonNull;
 use spin::Mutex;
-use alloc::sync::Arc;
 
 use super::hal::QuackHal;
 use crate::usr::fs::dev::block_dev::BlockDevice;
